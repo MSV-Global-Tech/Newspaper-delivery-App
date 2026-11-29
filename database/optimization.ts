@@ -1,16 +1,15 @@
 /**
  * Firebase Free Tier Optimizations
- * 
+ *
  * Firebase Free Tier Limits (Spark Plan):
  * - Firestore: 50K reads/day, 20K writes/day
  * - Storage: 5GB total
  * - Authentication: 10K verifications/month
  * - Cloud Functions: 125K invocations/month
- * 
+ *
  * This file contains optimizations to stay within free tier limits.
  */
 
-import { getFirestore, doc, getDoc, collection, getDocs, query, where, orderBy, limit, startAfter, writeBatch, runTransaction } from 'firebase/firestore';
 import { db } from './firebase';
 
 // ── OPTIMIZATION 1: Document Size Reduction ─────────────────────────────
@@ -46,13 +45,13 @@ export async function batchUpdateDocuments(
   collectionName: string,
   updates: Array<{ id: string; data: any }>
 ): Promise<void> {
-  const batch = writeBatch(db);
-  
+  const batch = db.batch();
+
   updates.forEach(({ id, data }) => {
-    const docRef = doc(db, collectionName, id);
+    const docRef = db.collection(collectionName).doc(id);
     batch.set(docRef, optimizeDocumentData(data));
   });
-  
+
   await batch.commit();
 }
 
@@ -64,15 +63,15 @@ export async function getPaginatedDocuments(
   pageSize: number = 20,
   lastDocument?: any
 ): Promise<{ documents: any[]; lastDocument: any }> {
-  let q = query(collection(db, collectionName), limit(pageSize));
-  
+  let q = db.collection(collectionName).limit(pageSize);
+
   if (lastDocument) {
-    q = query(collection(db, collectionName), orderBy('name'), startAfter(lastDocument), limit(pageSize));
+    q = db.collection(collectionName).orderBy('name').startAfter(lastDocument).limit(pageSize);
   }
-  
-  const snapshot = await getDocs(q);
-  const documents = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-  
+
+  const snapshot = await q.get();
+  const documents = snapshot.docs.map((doc: any) => ({ id: doc.id, ...doc.data() }));
+
   return {
     documents,
     lastDocument: snapshot.docs[snapshot.docs.length - 1]
@@ -117,30 +116,30 @@ export async function queryWithFilters(
   collectionName: string,
   filters: Array<{ field: string; operator: '==' | '>' | '<' | '>=' | '<='; value: any }>
 ): Promise<any[]> {
-  let q = query(collection(db, collectionName));
-  
+  let q: any = db.collection(collectionName);
+
   filters.forEach(({ field, operator, value }) => {
     switch (operator) {
       case '==':
-        q = query(q, where(field, '==', value));
+        q = q.where(field, '==', value);
         break;
       case '>':
-        q = query(q, where(field, '>', value));
+        q = q.where(field, '>', value);
         break;
       case '<':
-        q = query(q, where(field, '<', value));
+        q = q.where(field, '<', value);
         break;
       case '>=':
-        q = query(q, where(field, '>=', value));
+        q = q.where(field, '>=', value);
         break;
       case '<=':
-        q = query(q, where(field, '<=', value));
+        q = q.where(field, '<=', value);
         break;
     }
   });
-  
-  const snapshot = await getDocs(q);
-  return snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+
+  const snapshot = await q.get();
+  return snapshot.docs.map((doc: any) => ({ id: doc.id, ...doc.data() }));
 }
 
 // ── OPTIMIZATION 6: Image Compression Settings ─────────────────────────────
@@ -228,24 +227,23 @@ export async function fetchOnceWithCache(
   docId: string
 ): Promise<any> {
   const cacheKey = `${collectionName}_${docId}`;
-  
+
   // Check cache first
   const cached = dataCache.get(cacheKey);
   if (cached) {
     console.log('[Optimization] Cache hit for:', cacheKey);
     return cached;
   }
-  
+
   // Fetch from Firestore
-  const docRef = doc(db, collectionName, docId);
-  const docSnap = await getDoc(docRef);
-  
-  if (docSnap.exists()) {
+  const docSnap = await db.collection(collectionName).doc(docId).get();
+
+  if (docSnap.exists) {
     const data = { id: docSnap.id, ...docSnap.data() };
     dataCache.set(cacheKey, data);
     return data;
   }
-  
+
   return null;
 }
 

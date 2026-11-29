@@ -12,8 +12,7 @@
  * - Compression: 0.8 quality for screenshots
  */
 
-import { ref, uploadBytes, getDownloadURL, deleteObject } from 'firebase/storage';
-import { storage } from './firebase';
+import { storageRef as storage } from './firebase';
 import { compressImageForUpload } from '../utils/imageCompression';
 
 const NEWSPAPER_LOGOS_FOLDER = 'newspaper_logos';
@@ -121,12 +120,12 @@ export async function uploadNewspaperLogo(
 
   const blob = await uriToBlob(localUri);
   try {
-    const storageRef = ref(storage, objectPath);
-    const snapshot = await uploadBytes(storageRef, blob, {
+    const storageRef = storage.ref(objectPath);
+    const snapshot = await storageRef.put(blob, {
       contentType: mime,
       cacheControl: 'public, max-age=2592000',
     });
-    const publicUrl = await getDownloadURL(snapshot.ref);
+    const publicUrl = await snapshot.ref.getDownloadURL();
     return publicUrl;
   } finally {
     if (typeof (blob as any).close === 'function') {
@@ -159,12 +158,12 @@ export async function uploadImage(localUri: string, fullStoragePath: string): Pr
   const { mime } = guessMime(localUri);
   const blob = await uriToBlob(localUri);
   try {
-    const storageRef = ref(storage, fullStoragePath);
-    const snapshot = await uploadBytes(storageRef, blob, {
+    const storageRef = storage.ref(fullStoragePath);
+    const snapshot = await storageRef.put(blob, {
       contentType: mime,
       cacheControl: 'public, max-age=2592000',
     });
-    return await getDownloadURL(snapshot.ref);
+    return await snapshot.ref.getDownloadURL();
   } finally {
     if (typeof (blob as any).close === 'function') {
       try { (blob as any).close(); } catch { /* noop */ }
@@ -193,8 +192,8 @@ export async function deleteImage(pathOrUrl: string): Promise<void> {
   }
 
   try {
-    const storageRef = ref(storage, storagePath);
-    await deleteObject(storageRef);
+    const storageRef = storage.ref(storagePath);
+    await storageRef.delete();
   } catch (e: any) {
     const code = String(e?.code ?? '').toLowerCase();
     if (code === 'storage/object-not-found') return;

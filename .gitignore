@@ -9,3 +9,15 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 # @end expo-cli
+
+# Firebase secrets
+google-services.json
+google-services.plist
+GoogleService-Info.plist
+*.jks
+*.keystore
+
+# Environment files
+.env
+.env.local
+.env.*.local

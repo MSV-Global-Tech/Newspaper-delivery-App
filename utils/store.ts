@@ -314,7 +314,11 @@ export const store = {
     // Persist to Firestore in background (no await — non-blocking)
     if (user) {
       console.log('[Store] Setting user:', user.phone);
-      saveUser(user).catch(console.warn);
+      // Never persist `isAdmin` to Firestore: it is a UI-only flag derived from
+      // settings/app.adminUids. Writing it back let a stale local value silently
+      // overwrite the authoritative flag (which caused the admin dashboard denial).
+      const { isAdmin: _omitAdminFlag, ...persistableUser } = user;
+      saveUser(persistableUser as User).catch(console.warn);
       setSessionUser(user).catch((error) => {
         console.error('[Store] Failed to save session:', error);
       });
@@ -473,11 +477,18 @@ export const store = {
   },
 
   addAdminNumber(phone: string, name: string) {
+    const previous = adminUsers;
     if (!adminUsers.some(a => a.phone === phone)) {
       adminUsers = [...adminUsers, { name, phone }];
       notify();
     }
-    fbAddAdminNumber(phone, name).catch(console.warn);
+    // Roll the optimistic insert back if the write fails (e.g. that number has
+    // no account yet, so there is no UID to grant).
+    return fbAddAdminNumber(phone, name).catch((error) => {
+      adminUsers = previous;
+      notify();
+      throw error;
+    });
   },
 
   removeAdminNumber(phone: string) {

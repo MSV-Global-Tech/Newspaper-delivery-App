@@ -1,136 +1,211 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    
+
     // ────────────────────────────────────────────────────────────────────────
     // FIRESTORE SECURITY RULES
-    // 
-    // Optimized for free tier: Allow read/write for collections needed
-    // Removed overly broad collection group rule for security
+    //
+    // Native Firebase SDK - Authentication and Firestore share session
+    // UID-based ownership enforcement
+    // Separate lookup collection for phone + password workflow
     // ────────────────────────────────────────────────────────────────────────
-    
+
     // ────────────────────────────────────────────────────────────────────────
     // Helper Functions
     // ────────────────────────────────────────────────────────────────────────
-    
+
     // Check if user is authenticated
     function isAuthenticated() {
       return request.auth != null;
     }
-    
+
+    // Check if user is admin.
+    // Email/password auth does NOT populate request.auth.token.phone_number, so admin
+    // identity must be checked by UID. The authoritative list lives in
+    // settings/app.adminUids, which can only be written by an admin (see settings rules).
+    function isAdmin() {
+      return request.auth != null &&
+             exists(/databases/$(database)/documents/settings/app) &&
+             get(/databases/$(database)/documents/settings/app).data.adminUids is list &&
+             request.auth.uid in get(/databases/$(database)/documents/settings/app).data.adminUids;
+    }
+
+    // Check if user owns the document.
+    // Primary: the document's uid matches the caller's uid.
+    // Legacy: documents created before the Auth migration have no uid. The caller may
+    // access them only if the email stored on the document matches the caller's email,
+    // so an unrelated logged-in user can no longer read other accounts' documents.
+    function isOwner() {
+      return request.auth != null &&
+             (
+               request.auth.uid == resource.data.uid ||
+               (resource.data.uid == null &&
+                resource.data.email != null &&
+                resource.data.email == request.auth.token.email)
+             );
+    }
+
+    // Check if user is owner or admin
+    function isOwnerOrAdmin() {
+      return isOwner() || isAdmin();
+    }
+
     // ────────────────────────────────────────────────────────────────────────
-    // USERS COLLECTION (keyed by phone number)
+    // PUBLIC LOGIN LOOKUP COLLECTION (minimal data, no sensitive info)
     // ────────────────────────────────────────────────────────────────────────
-    
+
+    match /publicLoginLookup/{phone} {
+      // READ: Allow all (for phone + password login - only contains email)
+      allow read: if true;
+
+      // CREATE: Allow only if the lookup is bound to the caller's own UID
+      allow create: if isAuthenticated() &&
+                       request.resource.data.phone == phone &&
+                       request.resource.data.uid == request.auth.uid;
+
+      // UPDATE: Allow if authenticated and is admin
+      allow update: if isAdmin();
+
+      // DELETE: Allow admin, or the owner deleting their own lookup (account deletion)
+      allow delete: if isAdmin() ||
+                       (isAuthenticated() && resource.data.uid == request.auth.uid);
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // USERS COLLECTION (keyed by phone number) - FULLY PROTECTED
+    // ────────────────────────────────────────────────────────────────────────
+
     match /users/{phone} {
-      // READ: Allow all (for login functionality)
-      allow read: if true;
-      
-      // CREATE: Allow all (for signup functionality)
-      allow create: if request.resource.data.phone == phone;
-      
-      // UPDATE: Allow authenticated users or self-update
-      allow update: if isAuthenticated() ||
-                    (request.resource.data.phone == phone);
-      
-      // DELETE: Allow authenticated users
-      allow delete: if isAuthenticated();
+      // READ: Allow if authenticated and is owner or admin ONLY
+      // No unauthenticated read - use publicLoginLookup instead
+      allow read: if isOwnerOrAdmin();
+
+      // CREATE: Allow if authenticated and phone matches document ID (for signup)
+      allow create: if isAuthenticated() && request.resource.data.phone == phone;
+
+      // UPDATE: Allow if authenticated and is owner or admin
+      allow update: if isOwnerOrAdmin();
+
+      // DELETE: Allow if authenticated and is owner or admin
+      allow delete: if isOwnerOrAdmin();
     }
-    
+
     // ────────────────────────────────────────────────────────────────────────
-    // VENDORS COLLECTION
+    // PUBLIC VENDOR LOOKUP COLLECTION (minimal data, no sensitive info)
     // ────────────────────────────────────────────────────────────────────────
-    
+
+    match /publicVendorLookup/{vendorId} {
+      // READ: Allow all (for vendor + secret code login - only contains ID, name, secret code, email)
+      allow read: if true;
+
+      // CREATE: Allow if authenticated and is admin (admin creates vendors)
+      allow create: if isAdmin();
+
+      // UPDATE: Allow if authenticated and is admin
+      allow update: if isAdmin();
+
+      // DELETE: Allow if authenticated and is admin
+      allow delete: if isAdmin();
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // VENDORS COLLECTION (keyed by vendor ID) - FULLY PROTECTED
+    // ────────────────────────────────────────────────────────────────────────
+
     match /vendors/{vendorId} {
-      // READ: Allow all (for vendor operations)
-      allow read: if true;
-      
-      // CREATE: Allow all (for vendor signup)
-      allow create: if true;
-      
-      // UPDATE: Allow authenticated users
-      allow update: if isAuthenticated() || true;
-      
-      // DELETE: Allow authenticated users
-      allow delete: if isAuthenticated() || true;
+      // READ: Allow if authenticated and is owner or admin ONLY
+      // No unauthenticated read - use publicVendorLookup instead
+      allow read: if isOwnerOrAdmin();
+
+      // CREATE: Allow if authenticated and is admin (admin creates vendors)
+      allow create: if isAdmin();
+
+      // UPDATE: Allow if authenticated and is owner or admin
+      allow update: if isOwnerOrAdmin();
+
+      // DELETE: Allow if authenticated and is admin
+      allow delete: if isAdmin();
     }
-    
+
     // ────────────────────────────────────────────────────────────────────────
     // NEWSPAPERS COLLECTION (Public Catalog)
     // ────────────────────────────────────────────────────────────────────────
-    
+
     match /newspapers/{paperId} {
-      // READ: Public catalog
+      // READ: Public catalog (anyone can read)
       allow read: if true;
-      
-      // WRITE: Allow all (for admin operations)
-      allow write: if true;
+
+      // WRITE: Allow if authenticated and is admin
+      allow write: if isAdmin();
     }
-    
+
     // ────────────────────────────────────────────────────────────────────────
     // PAYMENTS COLLECTION
     // ────────────────────────────────────────────────────────────────────────
-    
+
     match /payments/{paymentId} {
-      // READ: Allow all (for payment history)
-      allow read: if true;
-      
-      // CREATE: Allow all (for payment creation)
-      allow create: if true;
-      
-      // UPDATE: Allow all (for payment updates)
-      allow update: if true;
-      
-      // DELETE: Allow all (for payment deletion)
-      allow delete: if true;
+      // READ: Allow if authenticated and is owner or admin
+      allow read: if isOwnerOrAdmin();
+
+      // CREATE: Allow if authenticated and UID matches customer UID
+      allow create: if isAuthenticated() && request.resource.data.uid == request.auth.uid;
+
+      // UPDATE: Allow if authenticated and is owner or admin
+      allow update: if isOwnerOrAdmin();
+
+      // DELETE: Allow if authenticated and is admin
+      allow delete: if isAdmin();
     }
-    
+
     // ────────────────────────────────────────────────────────────────────────
     // DELIVERIES COLLECTION (with sub-collections)
     // ────────────────────────────────────────────────────────────────────────
-    
+
     match /deliveries/{phone} {
-      // READ: Allow all (for delivery operations)
-      allow read: if true;
-      
-      // WRITE: Allow all (for delivery updates)
-      allow write: if true;
-      
+      // READ: Allow if authenticated and is owner or admin
+      allow read: if isOwnerOrAdmin();
+
+      // CREATE: Allow if authenticated and the root document carries the caller's UID
+      allow create: if isAuthenticated() && request.resource.data.uid == request.auth.uid;
+
+      // WRITE: Allow if authenticated and is owner or admin
+      allow write: if isOwnerOrAdmin();
+
       // Sub-collections: newspaper, milk, watercan
       match /{category}/{deliveryId} {
-        // READ: Allow all
-        allow read: if true;
-        
-        // CREATE: Allow all
-        allow create: if true;
-        
-        // UPDATE: Allow all
-        allow update: if true;
-        
-        // DELETE: Allow all
-        allow delete: if true;
+        // READ: Allow if authenticated and is owner or admin
+        allow read: if isOwnerOrAdmin();
+
+        // CREATE: Allow if authenticated and UID matches customer UID
+        allow create: if isAuthenticated() && request.resource.data.uid == request.auth.uid;
+
+        // UPDATE: Allow if authenticated and is owner or admin
+        allow update: if isOwnerOrAdmin();
+
+        // DELETE: Allow if authenticated and is admin
+        allow delete: if isAdmin();
       }
     }
-    
+
     // ────────────────────────────────────────────────────────────────────────
     // COLLECTION GROUP RULES (for collectionGroup queries)
     // ────────────────────────────────────────────────────────────────────────
-    
-    // Allow collectionGroup queries for newspaper deliveries only
+
+    // Allow collectionGroup queries for newspaper deliveries only (authenticated only)
     match /{path=**}/newspaper/{deliveryId} {
-      allow read: if true;
+      allow read: if isAuthenticated() && (resource.data.uid == request.auth.uid || isAdmin());
     }
-    
+
     // ────────────────────────────────────────────────────────────────────────
     // SETTINGS COLLECTION
     // ────────────────────────────────────────────────────────────────────────
-    
+
     match /settings/{settingId} {
-      // READ: Allow all
-      allow read: if true;
-      
-      // WRITE: Allow all (for admin operations)
-      allow write: if true;
+      // READ: Allow if authenticated and is admin
+      allow read: if isAdmin();
+
+      // WRITE: Allow if authenticated and is admin
+      allow write: if isAdmin();
     }
   }
 }

@@ -3,16 +3,8 @@
  * All Firestore operations for the 'deliveries' collection.
  * Restructured to use Sub-collections (documents) inside the user's document.
  */
-import {
-  collection,
-  collectionGroup,
-  doc,
-  setDoc,
-  onSnapshot,
-  updateDoc,
-  serverTimestamp,
-} from 'firebase/firestore';
-import { db } from './firebase';
+import { db, FieldValue } from './firebase';
+import { getAuthInstance } from './firebase';
 
 export interface DeliveryDoc {
   id: string;
@@ -34,6 +26,7 @@ export interface DeliveryDoc {
   homeImageUri?: string;
   location?: { lat: number; lng: number };
   createdAt?: any;
+  uid?: string; // Firebase Auth UID for security
 }
 
 const COL = 'deliveries';
@@ -50,10 +43,10 @@ export function listenDeliveries(callback: (docs: DeliveryDoc[]) => void) {
     callback(newsDocs);
   };
 
-  const unsubNews = onSnapshot(collectionGroup(db, 'newspaper'), (snap) => {
-    newsDocs = snap.docs.map((d) => ({ id: d.id, ...d.data() } as DeliveryDoc));
+  const unsubNews = db.collectionGroup('newspaper').onSnapshot((snap: any) => {
+    newsDocs = snap.docs.map((d: any) => ({ id: d.id, ...d.data() } as DeliveryDoc));
     emit();
-  }, (error) => console.error('[DB] listenDeliveries (newspaper) error:', error?.message));
+  }, (error: any) => console.error('[DB] listenDeliveries (newspaper) error:', error?.message));
 
   // Return a single unsubscribe function that cleans up all listeners
   return () => {
@@ -71,21 +64,25 @@ export async function addDelivery(delivery: Omit<DeliveryDoc, 'id'>) {
 
   const categorySub = 'newspaper'; // Only newspaper deliveries supported
 
+  const auth = getAuthInstance();
+  const uid = auth?.currentUser?.uid;
+
   // 1. Ensure the parent document exists (good practice so it doesn't appear as a "ghost" document in Firestore)
-  const parentDocRef = doc(db, COL, phone);
-  await setDoc(parentDocRef, {
+  //    It must carry the owner's uid so Firestore rules can verify ownership.
+  await db.collection(COL).doc(phone).set({
     phone,
+    uid: uid || null, // Set UID from Firebase Auth
     userDetails: { name: delivery.name, address: delivery.address, phone: delivery.phone },
-    updatedAt: serverTimestamp()
+    updatedAt: FieldValue.serverTimestamp()
   }, { merge: true });
 
   // 2. Add the specific order as a document inside the correct sub-collection
-  const subColRef = collection(db, COL, phone, categorySub);
-  const newOrderRef = doc(subColRef); // Auto-generates a document ID
-  
-  await setDoc(newOrderRef, {
+  const newOrderRef = db.collection(COL).doc(phone).collection(categorySub).doc();
+
+  await newOrderRef.set({
     ...delivery,
-    createdAt: serverTimestamp(),
+    uid: uid || null, // Set UID from Firebase Auth
+    createdAt: FieldValue.serverTimestamp(),
   });
 
   return newOrderRef.id;

@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { View, Text, StyleSheet, TouchableOpacity, ScrollView, TextInput, Alert, Modal, Image, Platform, Linking } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, ScrollView, TextInput, Alert, Modal, Image, Platform, Linking, KeyboardAvoidingView } from 'react-native';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import { PlusCircle, Clock, CheckCircle, FileText, X, ChevronRight, MapPin, Trash2, Search, Phone } from 'lucide-react-native';
 import { store } from '../utils/store';
@@ -14,7 +14,8 @@ function safeDate(str?: string) {
 function generateCode(existingVendors: VendorDoc[]): string {
   let max = 0;
   for (const v of existingVendors) {
-    const match = v.secretCode?.match(/^VEND(\d+)$/);
+    // Scan the vendor ID (e.g. "VEND001"), NOT secretCode (which is the last 4 phone digits).
+    const match = v.id?.match(/^VEND(\d+)$/);
     if (match) { const n = parseInt(match[1], 10); if (n > max) max = n; }
   }
   return `VEND${String(max + 1).padStart(3, '0')}`;
@@ -509,7 +510,7 @@ export default function AdminVendorsTab() {
       )}
 
       <Modal visible={isAddingVendor} animationType="slide" transparent>
-        <View style={s.overlay}>
+        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={s.overlay}>
           <View style={s.sheet}>
             <View style={s.sheetHeader}>
               <Text style={s.sheetTitle}>New Vendor</Text>
@@ -539,11 +540,11 @@ export default function AdminVendorsTab() {
               <Text style={s.saveBtnTxt}>Create Vendor</Text>
             </TouchableOpacity>
           </View>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
 
       <Modal visible={showBillModal} animationType="slide" transparent>
-        <View style={s.overlay}>
+        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={s.overlay}>
           <View style={[s.sheet, { height: '85%' }]}>
             <View style={s.sheetHeader}>
               <Text style={s.sheetTitle}>Generate Bill</Text>
@@ -604,7 +605,7 @@ export default function AdminVendorsTab() {
               <Text style={s.saveBtnTxt}>Generate Detailed Bill</Text>
             </TouchableOpacity>
           </View>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
 
       <Modal visible={!!selectedScreenshot} transparent>
@@ -618,7 +619,7 @@ export default function AdminVendorsTab() {
 
       {/* Paper Picker Modal */}
       <Modal visible={showPaperPicker} transparent animationType="fade">
-        <View style={s.overlay}>
+        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={s.overlay}>
           <View style={[s.sheet, { height: '75%' }]}>
             <View style={s.sheetHeader}>
               <Text style={s.sheetTitle}>Select Newspaper / Magazine</Text>
@@ -650,7 +651,7 @@ export default function AdminVendorsTab() {
               )}
             </ScrollView>
           </View>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
     </View>
   );

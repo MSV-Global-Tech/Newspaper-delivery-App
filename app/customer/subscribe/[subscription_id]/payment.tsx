@@ -12,6 +12,7 @@ import { IMAGES } from '../../../../assets/images';
 import { addDelivery } from '../../../../database/deliveries';
 import { addPayment } from '../../../../database/payments';
 import { updateUser } from '../../../../database/users';
+import { listenAppSettings } from '../../../../database/settings';
 
 const SUBSCRIPTION_FEE = 50; // Fixed 50 Rs
 
@@ -24,10 +25,21 @@ export default function PaymentScreen() {
   const [paymentDate, setPaymentDate] = useState('');
   const [savingBill, setSavingBill] = useState(false);
   const billRef = useRef<View>(null);
+  const [razorpayKey, setRazorpayKey] = useState('');
 
   useEffect(() => {
     const unsubscribe = store.subscribe(() => {
       setPapers(store.getPapers());
+    });
+    return unsubscribe;
+  }, []);
+
+  // Load Razorpay key from Firebase Settings
+  useEffect(() => {
+    const unsubscribe = listenAppSettings((settings) => {
+      if (settings.razorpayKey) {
+        setRazorpayKey(settings.razorpayKey);
+      }
     });
     return unsubscribe;
   }, []);
@@ -224,7 +236,7 @@ export default function PaymentScreen() {
     }
   };
 
-  // Razorpay HTML for payment
+  // Razorpay HTML for payment (with dynamic key from Firebase Settings)
   const razorpayHtml = `
     <!DOCTYPE html>
     <html>
@@ -235,7 +247,7 @@ export default function PaymentScreen() {
     <body>
       <script>
         var options = {
-          key: 'rzp_live_SuVsRVG2xaLYv4',
+          key: '${razorpayKey || 'rzp_live_SuVsRVG2xaLYv4'}',
           amount: ${SUBSCRIPTION_FEE * 100},
           currency: 'INR',
           name: 'Newspaper Delivery',

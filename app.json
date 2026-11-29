@@ -2,11 +2,10 @@
   "expo": {
     "name": "Newspaper Delivery",
     "slug": "newspaper-delivery-app",
-    "version": "1.0.2",
+    "version": "1.0.3",
     "orientation": "portrait",
     "icon": "./assets/logo.png",
     "userInterfaceStyle": "light",
-    "jsEngine": "hermes",
     "ios": {
       "supportsTablet": true,
       "infoPlist": {
@@ -18,7 +17,7 @@
     },
     "android": {
       "package": "com.newspaper.deliveryapp",
-      "versionCode": 42,
+      "versionCode": 50,
       "googleServicesFile": "./google-services.json",
       "icon": "./assets/logo.png",
       "adaptiveIcon": {
@@ -46,7 +45,7 @@
         "@react-native-firebase/app",
         {
           "android": {
-            "googleServicesFile": "./google-services.json"
+            "googleServicesFile": "./android/app/google-services.json"
           }
         }
       ],
@@ -54,7 +53,7 @@
         "@react-native-firebase/auth",
         {
           "android": {
-            "googleServicesFile": "./google-services.json"
+            "googleServicesFile": "./android/app/google-services.json"
           }
         }
       ],
@@ -91,6 +90,6 @@
         "projectId": "c29ba46b-1fcc-448f-bc0d-590bef2a7186"
       }
     },
-    "owner": "MSV-Global-Tech"
+    "owner": "msv-global"
   }
 }

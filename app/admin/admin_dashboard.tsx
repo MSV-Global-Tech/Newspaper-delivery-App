@@ -40,6 +40,8 @@ import {
   Briefcase,
   Settings,
   Database,
+  RefreshCw,
+  AlertTriangle,
 } from 'lucide-react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useState, useEffect } from 'react';
@@ -49,12 +51,14 @@ import { IMAGES, resolvePaperImage } from '../../assets/images';
 import { store } from '../../utils/store';
 import { getAdminOverviewSnapshot, setAdminOverviewSnapshot, type AdminOverviewSnapshot } from '../../utils/session';
 import { uploadNewspaperLogo, deleteImage, listenUsers, updateUser, deleteUser, saveUser } from '../../database';
-import { cleanupOldScreenshots, getCleanupStats, getStorageUsage } from '../../database/cleanup';
+import { cleanupOldScreenshots, getCleanupStats, getStorageUsage, getInactiveUsersStats, cleanupInactiveUsers } from '../../database/cleanup';
 import AdminVendorsTab from '../../components/AdminVendorsTab';
 import AdminCustomerBillingModal from '../../components/AdminCustomerBillingModal';
+import { getAuthInstance, db } from '../../database/firebase';
 
 export default function AdminScreen() {
-  const [activeTab, setActiveTab] = useState<'overview' | 'customers' | 'deliveries' | 'payments' | 'papers' | 'access' | 'vendors' | 'maintenance' | 'skipped'>('overview');
+  const [isAdminVerified, setIsAdminVerified] = useState(false);
+  const [activeTab, setActiveTab] = useState<'overview' | 'customers' | 'deliveries' | 'payments' | 'papers' | 'access' | 'vendors' | 'maintenance' | 'deletion' | 'skipped'>('overview');
   const [search, setSearch] = useState('');
   const [deliveries, setDeliveries] = useState(store.getDeliveries());
   const [papersList, setPapersList] = useState(store.getPapers());
@@ -136,6 +140,15 @@ export default function AdminScreen() {
     cutoffDate: new Date(),
   });
   const [isCleaning, setIsCleaning] = useState(false);
+  const [inactiveUsersStats, setInactiveUsersStats] = useState({
+    totalInactive: 0,
+    totalDeliveries: 0,
+    totalPayments: 0,
+    storageToFreeMB: 0,
+    cutoffDate: new Date(),
+  });
+  const [isCleaningUsers, setIsCleaningUsers] = useState(false);
+  const [statsLoaded, setStatsLoaded] = useState(false);
 
   // Limit alerts
   // Firebase Storage: 5GB limit for screenshots
@@ -186,21 +199,71 @@ export default function AdminScreen() {
     getAdminOverviewSnapshot().then(setPrevOverview).catch(() => { });
   }, []);
 
-  // Load storage and cleanup stats when maintenance tab is active
+  // Admin verification - check if current user is admin
   useEffect(() => {
-    if (activeTab === 'maintenance') {
-      loadMaintenanceStats();
-    }
-  }, [activeTab]);
+    const verifyAdmin = async () => {
+      const currentUser = store.getUser();
+      if (!currentUser) {
+        router.replace('/customer/login');
+        return;
+      }
+
+      // Authoritative check: the SAME source the Firestore rules use
+      // (settings/app.adminUids). Reading that doc only succeeds for an admin, so a
+      // non-admin gets permission-denied here and is rejected below.
+      let reason = 'unknown';
+      try {
+        const authUid = getAuthInstance()?.currentUser?.uid;
+        if (!authUid) {
+          reason = 'No Firebase Auth session on this device (authUid is null).';
+        } else {
+          const snap = await db.collection('settings').doc('app').get();
+          const adminUids = (snap.data() as any)?.adminUids;
+          console.log('[Admin] authUid:', authUid, 'adminUids:', JSON.stringify(adminUids));
+          if (Array.isArray(adminUids) && adminUids.includes(authUid)) {
+            store.setUser({ ...currentUser, isAdmin: true });
+            setIsAdminVerified(true);
+            return;
+          }
+          reason = `This account's UID (${authUid}) is not in settings/app.adminUids (${JSON.stringify(adminUids)}).`;
+        }
+      } catch (error: any) {
+        reason = `${error?.code || 'error'}: ${error?.message || ''}`;
+        console.log('[Admin] Admin check failed:', error?.code, error?.message);
+      }
+
+      // Not admin - redirect to login
+      Alert.alert('Access Denied', 'You do not have admin privileges.\n\nReason: ' + reason);
+      router.replace('/customer/login');
+    };
+
+    verifyAdmin();
+  }, []);
+
+  // NOTE: the "isAdminVerified" render gate lives at the very bottom of this
+  // component (just before the main return). It must NOT be placed here because
+  // several hooks (e.g. the overview-snapshot effect) are declared further down;
+  // returning early above them makes React render a different number of hooks on
+  // the next render and crash with a blank white screen.
+
+  // Load storage and cleanup stats only when admin explicitly refreshes (not auto-load to save reads)
+  // useEffect(() => {
+  //   if (activeTab === 'maintenance') {
+  //     loadMaintenanceStats();
+  //   }
+  // }, [activeTab]);
 
   const loadMaintenanceStats = async () => {
     try {
-      const [usage, stats] = await Promise.all([
+      const [usage, stats, inactiveStats] = await Promise.all([
         getStorageUsage(),
         getCleanupStats(),
+        getInactiveUsersStats(365), // 12 months
       ]);
       setStorageUsage(usage);
       setCleanupStats(stats);
+      setInactiveUsersStats(inactiveStats);
+      setStatsLoaded(true);
     } catch (error) {
       console.error('[Admin] Error loading maintenance stats:', error);
     }
@@ -231,6 +294,38 @@ export default function AdminScreen() {
               console.error('[Admin] Cleanup error:', error);
             } finally {
               setIsCleaning(false);
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  const handleCleanupInactiveUsers = async () => {
+    Alert.alert(
+      'Confirm Delete Inactive Users',
+      `This will permanently delete ${inactiveUsersStats.totalInactive} users who haven't logged in for 12 months, along with their ${inactiveUsersStats.totalDeliveries} deliveries and ${inactiveUsersStats.totalPayments} payments. This action cannot be undone.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: async () => {
+            setIsCleaningUsers(true);
+            try {
+              const result = await cleanupInactiveUsers(365); // 12 months
+              Alert.alert(
+                result.success ? 'Cleanup Complete' : 'Cleanup Finished',
+                result.message,
+                [{ text: 'OK' }]
+              );
+              // Reload stats (users list will auto-update via listenUsers)
+              await loadMaintenanceStats();
+            } catch (error) {
+              Alert.alert('Error', 'Failed to delete inactive users. Please try again.');
+              console.error('[Admin] Inactive users cleanup error:', error);
+            } finally {
+              setIsCleaningUsers(false);
             }
           },
         },
@@ -324,6 +419,12 @@ export default function AdminScreen() {
     }
 
     try {
+      const currentUser = store.getUser();
+      if (!currentUser || !currentUser.isAdmin) {
+        Alert.alert('Access Denied', 'Only admins can add customers.');
+        return;
+      }
+
       await saveUser({
         name: newCustomer.name.trim(),
         phone: newCustomer.phone.trim(),
@@ -513,6 +614,16 @@ export default function AdminScreen() {
 
   const normalizePhone = (phone: string) => phone.replace(/\D/g, '').slice(-10);
 
+  // Show only the date (no time) for values like ISO strings or Firestore timestamps
+  const formatDateOnly = (value: any) => {
+    if (!value) return '';
+    const date = typeof value === 'object' && typeof value.toDate === 'function'
+      ? value.toDate()
+      : new Date(value);
+    if (isNaN(date.getTime())) return '';
+    return date.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+  };
+
   const openCustomerPayments = (name: string, phone: string) => {
     setSelectedCustomer({ name, phone });
     setIsCustomerPaymentsOpen(true);
@@ -687,6 +798,17 @@ export default function AdminScreen() {
   );
   const selectedMonthBalance = Math.max(0, selectedMonthDue - selectedMonthPaid);
 
+  // Admin verification gate — placed AFTER every hook in this component so the
+  // number of hooks stays constant across renders (prevents the "Rendered more
+  // hooks than during the previous render" crash / blank white screen).
+  if (!isAdminVerified) {
+    return (
+      <SafeAreaView style={{ flex: 1, backgroundColor: '#F9FAFB', justifyContent: 'center', alignItems: 'center' }}>
+        <Text style={{ fontSize: 16, color: '#6B7280' }}>Verifying admin access...</Text>
+      </SafeAreaView>
+    );
+  }
+
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: '#F8FAFC' }}>
       <StatusBar barStyle="dark-content" backgroundColor="#FFFFFF" />
@@ -727,6 +849,7 @@ export default function AdminScreen() {
             { key: 'vendors', label: 'Vendors', icon: Briefcase },
             { key: 'access', label: 'Access', icon: Shield },
             { key: 'maintenance', label: 'Maintenance', icon: Settings },
+            { key: 'deletion', label: 'Deletion', icon: Trash2 },
           ] as const).map(({ key, label, icon: Icon }) => {
             const isActive = activeTab === key;
             return (
@@ -939,6 +1062,11 @@ export default function AdminScreen() {
                                   style: 'destructive',
                                   onPress: async () => {
                                     try {
+                                      const currentUser = store.getUser();
+                                      if (!currentUser || !currentUser.isAdmin) {
+                                        Alert.alert('Access Denied', 'Only admins can delete customers.');
+                                        return;
+                                      }
                                       await deleteUser(u.phone);
                                       Alert.alert('Deleted', `${displayName} has been permanently deleted.`);
                                     } catch (e: any) {
@@ -1257,7 +1385,7 @@ export default function AdminScreen() {
                 { label: 'Phone', value: selectedDelivery?.phone || '—' },
                 { label: 'Address', value: selectedDelivery?.address },
                 { label: 'Delivery Days', value: selectedDelivery?.days?.map(d => d.slice(0, 3)).join(', ') || '—' },
-                { label: 'Start Date', value: selectedDelivery?.startDate || '—' },
+                { label: 'Start Date', value: formatDateOnly(selectedDelivery?.startDate) || '—' },
                 { label: 'Order Fee (₹50)', value: selectedDelivery?.paymentMethod ? `Paid via ${selectedDelivery.paymentMethod}` : '—' },
                 { label: 'Delivery Time', value: selectedDelivery?.time || '5:30 AM' },
               ].map(row => (
@@ -1567,11 +1695,20 @@ export default function AdminScreen() {
                 />
                 <TouchableOpacity
                   style={[styles.addPaperBtn, { borderRadius: 12, height: 46 }]}
-                  onPress={() => {
+                  onPress={async () => {
+                    const currentUser = store.getUser();
+                    if (!currentUser || !currentUser.isAdmin) {
+                      Alert.alert('Access Denied', 'Only admins can add new admins.');
+                      return;
+                    }
                     if (newAdminPhone.length === 10 && newAdminName.trim().length > 0) {
-                      store.addAdminNumber(newAdminPhone, newAdminName.trim());
-                      setNewAdminPhone('');
-                      setNewAdminName('');
+                      try {
+                        await store.addAdminNumber(newAdminPhone, newAdminName.trim());
+                        setNewAdminPhone('');
+                        setNewAdminName('');
+                      } catch (error: any) {
+                        Alert.alert('Cannot add admin', error?.message || 'Failed to add admin.');
+                      }
                     }
                   }}
                 >
@@ -1614,263 +1751,352 @@ export default function AdminScreen() {
           <View style={styles.container}>
             <Text style={styles.sectionTitle}>Database Maintenance</Text>
 
-            {/* Firebase Storage Usage (Screenshots) */}
-            <View style={[
-              { backgroundColor: '#F8FAFC', padding: 16, borderRadius: 14, borderWidth: 1, borderColor: '#E2E8F0', marginBottom: 16 },
-              isStorageCritical && { backgroundColor: '#FEF2F2', borderColor: '#FECACA' },
-              isStorageWarning && !isStorageCritical && { backgroundColor: '#FFFBEB', borderColor: '#FDE68A' }
-            ]}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 12 }}>
-                <Database size={20} color={isStorageCritical ? '#DC2626' : isStorageWarning ? '#D97706' : '#2563EB'} />
-                <Text style={{ fontSize: 15, fontWeight: '600', color: '#1E293B', marginLeft: 8 }}>Firebase Storage (Screenshots)</Text>
+            {!statsLoaded ? (
+              <View style={{ backgroundColor: '#EFF6FF', padding: 24, borderRadius: 14, borderWidth: 1, borderColor: '#DBEAFE', marginBottom: 16, alignItems: 'center' }}>
+                <Database size={40} color="#2563EB" style={{ marginBottom: 12 }} />
+                <Text style={{ fontSize: 16, fontWeight: '600', color: '#1E40AF', marginBottom: 8, textAlign: 'center' }}>
+                  Statistics Not Loaded
+                </Text>
+                <Text style={{ fontSize: 13, color: '#64748B', textAlign: 'center', marginBottom: 16 }}>
+                  Click "Refresh Stats" to load maintenance statistics
+                </Text>
+                <TouchableOpacity
+                  style={[styles.addPaperBtn, { backgroundColor: '#2563EB' }]}
+                  onPress={loadMaintenanceStats}
+                  disabled={isCleaning || isCleaningUsers}
+                >
+                  <RefreshCw size={16} color="#FFFFFF" />
+                  <Text style={styles.addPaperBtnText}>Refresh Stats</Text>
+                </TouchableOpacity>
               </View>
-              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                <View>
-                  <Text style={[
-                    { fontSize: 24, fontWeight: '700', color: '#2563EB' },
-                    isStorageCritical && { color: '#DC2626' },
-                    isStorageWarning && !isStorageCritical && { color: '#D97706' }
-                  ]}>{storageUsage.estimatedSizeMB} MB</Text>
-                  <Text style={{ fontSize: 12, color: '#64748B', marginTop: 2 }}>of 5,000 MB (5GB) free tier</Text>
-                </View>
+            ) : (
+              <>
+                {/* Refresh Stats Button */}
+                <TouchableOpacity
+                  style={[styles.addPaperBtn, { backgroundColor: '#2563EB', marginBottom: 16 }]}
+                  onPress={loadMaintenanceStats}
+                  disabled={isCleaning || isCleaningUsers}
+                >
+                  <RefreshCw size={16} color="#FFFFFF" />
+                  <Text style={styles.addPaperBtnText}>Refresh Stats</Text>
+                </TouchableOpacity>
+
+                <Text style={{ fontSize: 11, color: '#64748B', textAlign: 'center', marginBottom: 16 }}>
+                  Click to load latest maintenance statistics (saves Firestore reads)
+                </Text>
+              </>
+            )}
+
+            {statsLoaded && (
+              <>
+                {/* Firebase Storage Usage (Screenshots) */}
                 <View style={[
-                  { backgroundColor: '#DBEAFE', paddingHorizontal: 12, paddingVertical: 6, borderRadius: 20 },
-                  isStorageCritical && { backgroundColor: '#FECACA' },
-                  isStorageWarning && !isStorageCritical && { backgroundColor: '#FDE68A' }
+                  { backgroundColor: '#F8FAFC', padding: 16, borderRadius: 14, borderWidth: 1, borderColor: '#E2E8F0', marginBottom: 16 },
+                  isStorageCritical && { backgroundColor: '#FEF2F2', borderColor: '#FECACA' },
+                  isStorageWarning && !isStorageCritical && { backgroundColor: '#FFFBEB', borderColor: '#FDE68A' }
                 ]}>
-                  <Text style={[
-                    { fontSize: 12, fontWeight: '600', color: '#2563EB' },
-                    isStorageCritical && { color: '#DC2626' },
-                    isStorageWarning && !isStorageCritical && { color: '#D97706' }
-                  ]}>{storagePercent}%</Text>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 12 }}>
+                    <Database size={20} color={isStorageCritical ? '#DC2626' : isStorageWarning ? '#D97706' : '#2563EB'} />
+                    <Text style={{ fontSize: 15, fontWeight: '600', color: '#1E293B', marginLeft: 8 }}>Firebase Storage (Screenshots)</Text>
+                  </View>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <View>
+                      <Text style={[
+                        { fontSize: 24, fontWeight: '700', color: '#2563EB' },
+                        isStorageCritical && { color: '#DC2626' },
+                        isStorageWarning && !isStorageCritical && { color: '#D97706' }
+                      ]}>{storageUsage.estimatedSizeMB} MB</Text>
+                      <Text style={{ fontSize: 12, color: '#64748B', marginTop: 2 }}>of 5,000 MB (5GB) free tier</Text>
+                    </View>
+                    <View style={[
+                      { backgroundColor: '#DBEAFE', paddingHorizontal: 12, paddingVertical: 6, borderRadius: 20 },
+                      isStorageCritical && { backgroundColor: '#FECACA' },
+                      isStorageWarning && !isStorageCritical && { backgroundColor: '#FDE68A' }
+                    ]}>
+                      <Text style={[
+                        { fontSize: 12, fontWeight: '600', color: '#2563EB' },
+                        isStorageCritical && { color: '#DC2626' },
+                        isStorageWarning && !isStorageCritical && { color: '#D97706' }
+                      ]}>{storagePercent}%</Text>
+                    </View>
+                  </View>
+                  <View style={{ marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: '#E2E8F0' }}>
+                    {isStorageCritical ? (
+                      <Text style={{ fontSize: 11, color: '#DC2626', fontWeight: '500' }}>
+                        ⚠️ CRITICAL: Only ~{Math.round((5000 - storageUsage.estimatedSizeMB) / 0.3)} screenshots remaining. Run cleanup now!
+                      </Text>
+                    ) : isStorageWarning ? (
+                      <Text style={{ fontSize: 11, color: '#D97706', fontWeight: '500' }}>
+                        ⚠️ WARNING: ~{Math.round((5000 - storageUsage.estimatedSizeMB) / 0.3)} screenshots remaining. Consider cleanup soon.
+                      </Text>
+                    ) : (
+                      <Text style={{ fontSize: 11, color: '#10B981', fontWeight: '500' }}>
+                        ✅ You can still store ~{Math.round((5000 - storageUsage.estimatedSizeMB) / 0.3)} more screenshots
+                      </Text>
+                    )}
+                  </View>
                 </View>
-              </View>
-              <View style={{ marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: '#E2E8F0' }}>
-                {isStorageCritical ? (
-                  <Text style={{ fontSize: 11, color: '#DC2626', fontWeight: '500' }}>
-                    ⚠️ CRITICAL: Only ~{Math.round((5000 - storageUsage.estimatedSizeMB) / 0.3)} screenshots remaining. Run cleanup now!
-                  </Text>
-                ) : isStorageWarning ? (
-                  <Text style={{ fontSize: 11, color: '#D97706', fontWeight: '500' }}>
-                    ⚠️ WARNING: ~{Math.round((5000 - storageUsage.estimatedSizeMB) / 0.3)} screenshots remaining. Consider cleanup soon.
-                  </Text>
-                ) : (
-                  <Text style={{ fontSize: 11, color: '#10B981', fontWeight: '500' }}>
-                    ✅ You can still store ~{Math.round((5000 - storageUsage.estimatedSizeMB) / 0.3)} more screenshots
-                  </Text>
-                )}
-              </View>
-            </View>
 
-            {/* User Usage Stats */}
-            <View style={{ backgroundColor: '#F8FAFC', padding: 16, borderRadius: 14, borderWidth: 1, borderColor: '#E2E8F0', marginBottom: 16 }}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 12 }}>
-                <Users size={20} color="#2563EB" />
-                <Text style={{ fontSize: 15, fontWeight: '600', color: '#1E293B', marginLeft: 8 }}>User Usage</Text>
-              </View>
-              <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
-                <View>
-                  <Text style={{ fontSize: 13, color: '#64748B' }}>Total Users</Text>
-                  <Text style={{ fontSize: 18, fontWeight: '600', color: '#1E293B' }}>{usersList.length}</Text>
+                {/* User Usage Stats */}
+                <View style={{ backgroundColor: '#F8FAFC', padding: 16, borderRadius: 14, borderWidth: 1, borderColor: '#E2E8F0', marginBottom: 16 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 12 }}>
+                    <Users size={20} color="#2563EB" />
+                    <Text style={{ fontSize: 15, fontWeight: '600', color: '#1E293B', marginLeft: 8 }}>User Usage</Text>
+                  </View>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                    <View>
+                      <Text style={{ fontSize: 13, color: '#64748B' }}>Total Users</Text>
+                      <Text style={{ fontSize: 18, fontWeight: '600', color: '#1E293B' }}>{usersList.length}</Text>
+                    </View>
+                    <View>
+                      <Text style={{ fontSize: 13, color: '#64748B' }}>Total Bills</Text>
+                      <Text style={{ fontSize: 18, fontWeight: '600', color: '#1E293B' }}>{storageUsage.totalBills}</Text>
+                    </View>
+                    <View>
+                      <Text style={{ fontSize: 13, color: '#64748B' }}>Total Payments</Text>
+                      <Text style={{ fontSize: 18, fontWeight: '600', color: '#1E293B' }}>{storageUsage.totalPayments}</Text>
+                    </View>
+                  </View>
                 </View>
-                <View>
-                  <Text style={{ fontSize: 13, color: '#64748B' }}>Total Bills</Text>
-                  <Text style={{ fontSize: 18, fontWeight: '600', color: '#1E293B' }}>{storageUsage.totalBills}</Text>
-                </View>
-                <View>
-                  <Text style={{ fontSize: 13, color: '#64748B' }}>Total Payments</Text>
-                  <Text style={{ fontSize: 18, fontWeight: '600', color: '#1E293B' }}>{storageUsage.totalPayments}</Text>
-                </View>
-              </View>
-            </View>
 
-            {/* Screenshot Stats */}
-            <View style={{ backgroundColor: '#F8FAFC', padding: 16, borderRadius: 14, borderWidth: 1, borderColor: '#E2E8F0', marginBottom: 16 }}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 12 }}>
-                <ImageIcon size={20} color="#2563EB" />
-                <Text style={{ fontSize: 15, fontWeight: '600', color: '#1E293B', marginLeft: 8 }}>Screenshots</Text>
-              </View>
-              <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
-                <View>
-                  <Text style={{ fontSize: 13, color: '#64748B' }}>Bills with screenshots</Text>
-                  <Text style={{ fontSize: 18, fontWeight: '600', color: '#1E293B' }}>{storageUsage.billsWithScreenshots}</Text>
+                {/* Screenshot Stats */}
+                <View style={{ backgroundColor: '#F8FAFC', padding: 16, borderRadius: 14, borderWidth: 1, borderColor: '#E2E8F0', marginBottom: 16 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 12 }}>
+                    <ImageIcon size={20} color="#2563EB" />
+                    <Text style={{ fontSize: 15, fontWeight: '600', color: '#1E293B', marginLeft: 8 }}>Screenshots</Text>
+                  </View>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                    <View>
+                      <Text style={{ fontSize: 13, color: '#64748B' }}>Bills with screenshots</Text>
+                      <Text style={{ fontSize: 18, fontWeight: '600', color: '#1E293B' }}>{storageUsage.billsWithScreenshots}</Text>
+                    </View>
+                    <View>
+                      <Text style={{ fontSize: 13, color: '#64748B' }}>Payments with screenshots</Text>
+                      <Text style={{ fontSize: 18, fontWeight: '600', color: '#1E293B' }}>{storageUsage.paymentsWithScreenshots}</Text>
+                    </View>
+                  </View>
                 </View>
-                <View>
-                  <Text style={{ fontSize: 13, color: '#64748B' }}>Payments with screenshots</Text>
-                  <Text style={{ fontSize: 18, fontWeight: '600', color: '#1E293B' }}>{storageUsage.paymentsWithScreenshots}</Text>
-                </View>
-              </View>
-            </View>
 
-            {/* Firestore Database Usage */}
-            <View style={[
-              { backgroundColor: '#F8FAFC', padding: 16, borderRadius: 14, borderWidth: 1, borderColor: '#E2E8F0', marginBottom: 16 },
-              isDbCritical && { backgroundColor: '#FEF2F2', borderColor: '#FECACA' },
-              isDbWarning && !isDbCritical && { backgroundColor: '#FFFBEB', borderColor: '#FDE68A' }
-            ]}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 12 }}>
-                <FileText size={20} color={isDbCritical ? '#DC2626' : isDbWarning ? '#D97706' : '#2563EB'} />
-                <Text style={{ fontSize: 15, fontWeight: '600', color: '#1E293B', marginLeft: 8 }}>Firestore Database</Text>
-              </View>
-              <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
-                <View>
-                  <Text style={{ fontSize: 13, color: '#64748B' }}>Est. Size</Text>
-                  <Text style={[
-                    { fontSize: 18, fontWeight: '600', color: '#2563EB' },
-                    isDbCritical && { color: '#DC2626' },
-                    isDbWarning && !isDbCritical && { color: '#D97706' }
-                  ]}>{dbUsageMB} MB</Text>
-                </View>
-                <View>
-                  <Text style={{ fontSize: 13, color: '#64748B' }}>of 1,024 MB</Text>
-                  <Text style={[
-                    { fontSize: 18, fontWeight: '600', color: '#10B981' },
-                    isDbCritical && { color: '#DC2626' },
-                    isDbWarning && !isDbCritical && { color: '#D97706' }
-                  ]}>{dbPercent}%</Text>
-                </View>
-              </View>
-              <View style={{ marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: '#E2E8F0' }}>
-                {isDbCritical ? (
-                  <Text style={{ fontSize: 11, color: '#DC2626', fontWeight: '500' }}>
-                    ⚠️ CRITICAL: Database approaching 1GB limit
-                  </Text>
-                ) : isDbWarning ? (
-                  <Text style={{ fontSize: 11, color: '#D97706', fontWeight: '500' }}>
-                    ⚠️ WARNING: Database usage at {dbPercent}%
-                  </Text>
-                ) : (
-                  <Text style={{ fontSize: 11, color: '#10B981', fontWeight: '500' }}>
-                    ✅ Database usage healthy (~{1024 - dbUsageMB} MB remaining)
-                  </Text>
-                )}
-              </View>
-            </View>
-
-            {/* Daily Operations */}
-            <View style={[
-              { backgroundColor: '#F8FAFC', padding: 16, borderRadius: 14, borderWidth: 1, borderColor: '#E2E8F0', marginBottom: 16 },
-              (isReadsCritical || isWritesCritical) && { backgroundColor: '#FEF2F2', borderColor: '#FECACA' },
-              ((isReadsWarning || isWritesWarning) && !(isReadsCritical || isWritesCritical)) && { backgroundColor: '#FFFBEB', borderColor: '#FDE68A' }
-            ]}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 12 }}>
-                <TrendingUp size={20} color={(isReadsCritical || isWritesCritical) ? '#DC2626' : (isReadsWarning || isWritesWarning) ? '#D97706' : '#2563EB'} />
-                <Text style={{ fontSize: 15, fontWeight: '600', color: '#1E293B', marginLeft: 8 }}>Daily Operations</Text>
-              </View>
-              <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 8 }}>
-                <View>
-                  <Text style={{ fontSize: 13, color: '#64748B' }}>Reads</Text>
-                  <Text style={[
-                    { fontSize: 16, fontWeight: '600', color: '#1E293B' },
-                    isReadsCritical && { color: '#DC2626' },
-                    isReadsWarning && !isReadsCritical && { color: '#D97706' }
-                  ]}>{estimatedReads}/50,000</Text>
-                </View>
-                <View>
-                  <Text style={{ fontSize: 13, color: '#64748B' }}>Writes</Text>
-                  <Text style={[
-                    { fontSize: 16, fontWeight: '600', color: '#1E293B' },
-                    isWritesCritical && { color: '#DC2626' },
-                    isWritesWarning && !isWritesCritical && { color: '#D97706' }
-                  ]}>{estimatedWrites}/20,000</Text>
-                </View>
-              </View>
-              <View style={{ marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: '#E2E8F0' }}>
-                {(isReadsCritical || isWritesCritical) ? (
-                  <Text style={{ fontSize: 11, color: '#DC2626', fontWeight: '500' }}>
-                    ⚠️ CRITICAL: Only {Math.round(50000 - estimatedReads)} reads & {Math.round(20000 - estimatedWrites)} writes remaining today
-                  </Text>
-                ) : (isReadsWarning || isWritesWarning) ? (
-                  <Text style={{ fontSize: 11, color: '#D97706', fontWeight: '500' }}>
-                    ⚠️ WARNING: {Math.round(50000 - estimatedReads)} reads & {Math.round(20000 - estimatedWrites)} writes remaining today
-                  </Text>
-                ) : (
-                  <Text style={{ fontSize: 11, color: '#10B981', fontWeight: '500' }}>
-                    ✅ {Math.round(50000 - estimatedReads)} reads & {Math.round(20000 - estimatedWrites)} writes remaining today
-                  </Text>
-                )}
-              </View>
-            </View>
-
-            {/* Firebase Auth */}
-            <View style={[
-              { backgroundColor: '#F8FAFC', padding: 16, borderRadius: 14, borderWidth: 1, borderColor: '#E2E8F0', marginBottom: 16 },
-              isAuthCritical && { backgroundColor: '#FEF2F2', borderColor: '#FECACA' },
-              isAuthWarning && !isAuthCritical && { backgroundColor: '#FFFBEB', borderColor: '#FDE68A' }
-            ]}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 12 }}>
-                <Shield size={20} color={isAuthCritical ? '#DC2626' : isAuthWarning ? '#D97706' : '#2563EB'} />
-                <Text style={{ fontSize: 15, fontWeight: '600', color: '#1E293B', marginLeft: 8 }}>Firebase Auth</Text>
-              </View>
-              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                <View>
-                  <Text style={[
-                    { fontSize: 24, fontWeight: '700', color: '#2563EB' },
-                    isAuthCritical && { color: '#DC2626' },
-                    isAuthWarning && !isAuthCritical && { color: '#D97706' }
-                  ]}>{estimatedAuth}</Text>
-                  <Text style={{ fontSize: 12, color: '#64748B', marginTop: 2 }}>of 50,000 daily sign-ins</Text>
-                </View>
+                {/* Firestore Database Usage */}
                 <View style={[
-                  { backgroundColor: '#DBEAFE', paddingHorizontal: 12, paddingVertical: 6, borderRadius: 20 },
-                  isAuthCritical && { backgroundColor: '#FECACA' },
-                  isAuthWarning && !isAuthCritical && { backgroundColor: '#FDE68A' }
+                  { backgroundColor: '#F8FAFC', padding: 16, borderRadius: 14, borderWidth: 1, borderColor: '#E2E8F0', marginBottom: 16 },
+                  isDbCritical && { backgroundColor: '#FEF2F2', borderColor: '#FECACA' },
+                  isDbWarning && !isDbCritical && { backgroundColor: '#FFFBEB', borderColor: '#FDE68A' }
                 ]}>
-                  <Text style={[
-                    { fontSize: 12, fontWeight: '600', color: '#2563EB' },
-                    isAuthCritical && { color: '#DC2626' },
-                    isAuthWarning && !isAuthCritical && { color: '#D97706' }
-                  ]}>{authPercent}%</Text>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 12 }}>
+                    <FileText size={20} color={isDbCritical ? '#DC2626' : isDbWarning ? '#D97706' : '#2563EB'} />
+                    <Text style={{ fontSize: 15, fontWeight: '600', color: '#1E293B', marginLeft: 8 }}>Firestore Database</Text>
+                  </View>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                    <View>
+                      <Text style={{ fontSize: 13, color: '#64748B' }}>Est. Size</Text>
+                      <Text style={[
+                        { fontSize: 18, fontWeight: '600', color: '#2563EB' },
+                        isDbCritical && { color: '#DC2626' },
+                        isDbWarning && !isDbCritical && { color: '#D97706' }
+                      ]}>{dbUsageMB} MB</Text>
+                    </View>
+                    <View>
+                      <Text style={{ fontSize: 13, color: '#64748B' }}>of 1,024 MB</Text>
+                      <Text style={[
+                        { fontSize: 18, fontWeight: '600', color: '#10B981' },
+                        isDbCritical && { color: '#DC2626' },
+                        isDbWarning && !isDbCritical && { color: '#D97706' }
+                      ]}>{dbPercent}%</Text>
+                    </View>
+                  </View>
+                  <View style={{ marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: '#E2E8F0' }}>
+                    {isDbCritical ? (
+                      <Text style={{ fontSize: 11, color: '#DC2626', fontWeight: '500' }}>
+                        ⚠️ CRITICAL: Database approaching 1GB limit
+                      </Text>
+                    ) : isDbWarning ? (
+                      <Text style={{ fontSize: 11, color: '#D97706', fontWeight: '500' }}>
+                        ⚠️ WARNING: Database usage at {dbPercent}%
+                      </Text>
+                    ) : (
+                      <Text style={{ fontSize: 11, color: '#10B981', fontWeight: '500' }}>
+                        ✅ Database usage healthy (~{1024 - dbUsageMB} MB remaining)
+                      </Text>
+                    )}
+                  </View>
                 </View>
-              </View>
-              <View style={{ marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: '#E2E8F0' }}>
-                {isAuthCritical ? (
-                  <Text style={{ fontSize: 11, color: '#DC2626', fontWeight: '500' }}>
-                    ⚠️ CRITICAL: Only {Math.round(50000 - estimatedAuth)} Firebase Auth sign-ins remaining today
-                  </Text>
-                ) : isAuthWarning ? (
-                  <Text style={{ fontSize: 11, color: '#D97706', fontWeight: '500' }}>
-                    ⚠️ WARNING: {Math.round(50000 - estimatedAuth)} Firebase Auth sign-ins remaining today
-                  </Text>
-                ) : (
-                  <Text style={{ fontSize: 11, color: '#10B981', fontWeight: '500' }}>
-                    ✅ {Math.round(50000 - estimatedAuth)} Firebase Auth sign-ins remaining today
-                  </Text>
-                )}
-              </View>
-            </View>
 
-            {/* Cleanup Stats */}
-            <View style={{ backgroundColor: '#FEF3C7', padding: 16, borderRadius: 14, borderWidth: 1, borderColor: '#FCD34D', marginBottom: 16 }}>
+                {/* Daily Operations */}
+                <View style={[
+                  { backgroundColor: '#F8FAFC', padding: 16, borderRadius: 14, borderWidth: 1, borderColor: '#E2E8F0', marginBottom: 16 },
+                  (isReadsCritical || isWritesCritical) && { backgroundColor: '#FEF2F2', borderColor: '#FECACA' },
+                  ((isReadsWarning || isWritesWarning) && !(isReadsCritical || isWritesCritical)) && { backgroundColor: '#FFFBEB', borderColor: '#FDE68A' }
+                ]}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 12 }}>
+                    <TrendingUp size={20} color={(isReadsCritical || isWritesCritical) ? '#DC2626' : (isReadsWarning || isWritesWarning) ? '#D97706' : '#2563EB'} />
+                    <Text style={{ fontSize: 15, fontWeight: '600', color: '#1E293B', marginLeft: 8 }}>Daily Operations</Text>
+                  </View>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 8 }}>
+                    <View>
+                      <Text style={{ fontSize: 13, color: '#64748B' }}>Reads</Text>
+                      <Text style={[
+                        { fontSize: 16, fontWeight: '600', color: '#1E293B' },
+                        isReadsCritical && { color: '#DC2626' },
+                        isReadsWarning && !isReadsCritical && { color: '#D97706' }
+                      ]}>{estimatedReads}/50,000</Text>
+                    </View>
+                    <View>
+                      <Text style={{ fontSize: 13, color: '#64748B' }}>Writes</Text>
+                      <Text style={[
+                        { fontSize: 16, fontWeight: '600', color: '#1E293B' },
+                        isWritesCritical && { color: '#DC2626' },
+                        isWritesWarning && !isWritesCritical && { color: '#D97706' }
+                      ]}>{estimatedWrites}/20,000</Text>
+                    </View>
+                  </View>
+                  <View style={{ marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: '#E2E8F0' }}>
+                    {(isReadsCritical || isWritesCritical) ? (
+                      <Text style={{ fontSize: 11, color: '#DC2626', fontWeight: '500' }}>
+                        ⚠️ CRITICAL: Only {Math.round(50000 - estimatedReads)} reads & {Math.round(20000 - estimatedWrites)} writes remaining today
+                      </Text>
+                    ) : (isReadsWarning || isWritesWarning) ? (
+                      <Text style={{ fontSize: 11, color: '#D97706', fontWeight: '500' }}>
+                        ⚠️ WARNING: {Math.round(50000 - estimatedReads)} reads & {Math.round(20000 - estimatedWrites)} writes remaining today
+                      </Text>
+                    ) : (
+                      <Text style={{ fontSize: 11, color: '#10B981', fontWeight: '500' }}>
+                        ✅ {Math.round(50000 - estimatedReads)} reads & {Math.round(20000 - estimatedWrites)} writes remaining today
+                      </Text>
+                    )}
+                  </View>
+                </View>
+
+                {/* Firebase Auth */}
+                <View style={[
+                  { backgroundColor: '#F8FAFC', padding: 16, borderRadius: 14, borderWidth: 1, borderColor: '#E2E8F0', marginBottom: 16 },
+                  isAuthCritical && { backgroundColor: '#FEF2F2', borderColor: '#FECACA' },
+                  isAuthWarning && !isAuthCritical && { backgroundColor: '#FFFBEB', borderColor: '#FDE68A' }
+                ]}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 12 }}>
+                    <Shield size={20} color={isAuthCritical ? '#DC2626' : isAuthWarning ? '#D97706' : '#2563EB'} />
+                    <Text style={{ fontSize: 15, fontWeight: '600', color: '#1E293B', marginLeft: 8 }}>Firebase Auth</Text>
+                  </View>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <View>
+                      <Text style={[
+                        { fontSize: 24, fontWeight: '700', color: '#2563EB' },
+                        isAuthCritical && { color: '#DC2626' },
+                        isAuthWarning && !isAuthCritical && { color: '#D97706' }
+                      ]}>{estimatedAuth}</Text>
+                      <Text style={{ fontSize: 12, color: '#64748B', marginTop: 2 }}>of 50,000 daily sign-ins</Text>
+                    </View>
+                    <View style={[
+                      { backgroundColor: '#DBEAFE', paddingHorizontal: 12, paddingVertical: 6, borderRadius: 20 },
+                      isAuthCritical && { backgroundColor: '#FECACA' },
+                      isAuthWarning && !isAuthCritical && { backgroundColor: '#FDE68A' }
+                    ]}>
+                      <Text style={[
+                        { fontSize: 12, fontWeight: '600', color: '#2563EB' },
+                        isAuthCritical && { color: '#DC2626' },
+                        isAuthWarning && !isAuthCritical && { color: '#D97706' }
+                      ]}>{authPercent}%</Text>
+                    </View>
+                  </View>
+                  <View style={{ marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: '#E2E8F0' }}>
+                    {isAuthCritical ? (
+                      <Text style={{ fontSize: 11, color: '#DC2626', fontWeight: '500' }}>
+                        ⚠️ CRITICAL: Only {Math.round(50000 - estimatedAuth)} Firebase Auth sign-ins remaining today
+                      </Text>
+                    ) : isAuthWarning ? (
+                      <Text style={{ fontSize: 11, color: '#D97706', fontWeight: '500' }}>
+                        ⚠️ WARNING: {Math.round(50000 - estimatedAuth)} Firebase Auth sign-ins remaining today
+                      </Text>
+                    ) : (
+                      <Text style={{ fontSize: 11, color: '#10B981', fontWeight: '500' }}>
+                        ✅ {Math.round(50000 - estimatedAuth)} Firebase Auth sign-ins remaining today
+                      </Text>
+                    )}
+                  </View>
+                </View>
+
+                {/* Cleanup Stats */}
+                <View style={{ backgroundColor: '#FEF3C7', padding: 16, borderRadius: 14, borderWidth: 1, borderColor: '#FCD34D', marginBottom: 16 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 8 }}>
+                    <Trash2 size={20} color="#D97706" />
+                    <Text style={{ fontSize: 15, fontWeight: '600', color: '#92400E', marginLeft: 8 }}>Old Screenshots (30+ days)</Text>
+                  </View>
+                  <Text style={{ fontSize: 24, fontWeight: '700', color: '#D97706' }}>{cleanupStats.totalOldScreenshots}</Text>
+                  <Text style={{ fontSize: 12, color: '#92400E', marginTop: 2 }}>
+                    Can free ~{cleanupStats.storageToFreeMB} MB of storage
+                  </Text>
+                </View>
+
+                {/* Cleanup Button */}
+                <TouchableOpacity
+                  style={[styles.addPaperBtn, { backgroundColor: '#DC2626', marginBottom: 12 }]}
+                  onPress={handleCleanup}
+                  disabled={isCleaning}
+                >
+                  {isCleaning ? (
+                    <Text style={styles.addPaperBtnText}>Cleaning...</Text>
+                  ) : (
+                    <>
+                      <Trash2 size={16} color="#FFFFFF" />
+                      <Text style={styles.addPaperBtnText}>Run 30-Day Cleanup</Text>
+                    </>
+                  )}
+                </TouchableOpacity>
+
+                <Text style={{ fontSize: 11, color: '#64748B', textAlign: 'center', marginTop: 8, marginBottom: 24 }}>
+                  This will permanently delete screenshots older than 30 days
+                </Text>
+              </>
+            )}
+          </View>
+        )}
+
+        {activeTab === 'deletion' && (
+          <View style={styles.container}>
+            <Text style={styles.sectionTitle}>Data Deletion</Text>
+
+            {/* Inactive Users Stats */}
+            <View style={{ backgroundColor: '#FEE2E2', padding: 16, borderRadius: 14, borderWidth: 1, borderColor: '#FECACA', marginBottom: 16 }}>
               <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 8 }}>
-                <Trash2 size={20} color="#D97706" />
-                <Text style={{ fontSize: 15, fontWeight: '600', color: '#92400E', marginLeft: 8 }}>Old Screenshots (30+ days)</Text>
+                <Users size={20} color="#DC2626" />
+                <Text style={{ fontSize: 15, fontWeight: '600', color: '#991B1B', marginLeft: 8 }}>Inactive Users (12+ months)</Text>
               </View>
-              <Text style={{ fontSize: 24, fontWeight: '700', color: '#D97706' }}>{cleanupStats.totalOldScreenshots}</Text>
-              <Text style={{ fontSize: 12, color: '#92400E', marginTop: 2 }}>
-                Can free ~{cleanupStats.storageToFreeMB} MB of storage
+              <Text style={{ fontSize: 24, fontWeight: '700', color: '#DC2626' }}>{inactiveUsersStats.totalInactive}</Text>
+              <Text style={{ fontSize: 12, color: '#991B1B', marginTop: 2 }}>
+                With {inactiveUsersStats.totalDeliveries} deliveries and {inactiveUsersStats.totalPayments} payments
               </Text>
             </View>
 
-            {/* Cleanup Button */}
+            {/* Delete Inactive Users Button */}
             <TouchableOpacity
-              style={[styles.addPaperBtn, { backgroundColor: '#DC2626', marginBottom: 12 }]}
-              onPress={handleCleanup}
-              disabled={isCleaning}
+              style={[styles.addPaperBtn, { backgroundColor: '#991B1B', marginBottom: 12 }]}
+              onPress={handleCleanupInactiveUsers}
+              disabled={isCleaningUsers}
             >
-              {isCleaning ? (
-                <Text style={styles.addPaperBtnText}>Cleaning...</Text>
+              {isCleaningUsers ? (
+                <Text style={styles.addPaperBtnText}>Deleting...</Text>
               ) : (
                 <>
                   <Trash2 size={16} color="#FFFFFF" />
-                  <Text style={styles.addPaperBtnText}>Run 30-Day Cleanup</Text>
+                  <Text style={styles.addPaperBtnText}>Delete Inactive Users</Text>
                 </>
               )}
             </TouchableOpacity>
 
-            <Text style={{ fontSize: 11, color: '#64748B', textAlign: 'center', marginTop: 8 }}>
-              This will permanently delete screenshots older than 30 days
+            <Text style={{ fontSize: 11, color: '#64748B', textAlign: 'center', marginTop: 8, marginBottom: 24 }}>
+              This will permanently delete users who haven't logged in for 12 months
             </Text>
+
+            {/* Warning Notice */}
+            <View style={{ backgroundColor: '#FEF2F2', padding: 16, borderRadius: 14, borderWidth: 1, borderColor: '#FECACA', marginBottom: 16 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 8 }}>
+                <AlertTriangle style={{ marginRight: 8 }} color="#DC2626" />
+                <Text style={{ fontSize: 14, fontWeight: '600', color: '#991B1B' }}>Warning</Text>
+              </View>
+              <Text style={{ fontSize: 12, color: '#991B1B', lineHeight: 18 }}>
+                Deletion actions are permanent and cannot be undone. Please verify the data before proceeding.
+              </Text>
+            </View>
           </View>
         )}
 

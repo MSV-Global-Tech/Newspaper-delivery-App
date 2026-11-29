@@ -373,7 +373,6 @@ const styles = StyleSheet.create({
   },
   confirmButtonTextActive: {
     color: '#FFFFFF',
-    fontWeight: '700',
   },
   proceedButton: {
     backgroundColor: '#2563EB',

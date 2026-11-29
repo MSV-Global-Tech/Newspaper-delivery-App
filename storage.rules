@@ -1,0 +1,86 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    // ────────────────────────────────────────────────────────────────────────
+    // STORAGE SECURITY RULES
+    //
+    // Native Firebase Storage - shares authentication with Firebase Auth
+    // UID-based ownership enforcement
+    // ────────────────────────────────────────────────────────────────────────
+
+    // ────────────────────────────────────────────────────────────────────────
+    // Helper Functions
+    // ────────────────────────────────────────────────────────────────────────
+
+    // Check if user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if user is admin (by UID from Firestore settings)
+    // Email/password auth does NOT populate phone_number, so use UID
+    function isAdmin() {
+      return request.auth != null &&
+             firestore.get(/databases/(default)/documents/settings/app).data.adminUids is list &&
+             request.auth.uid in firestore.get(/databases/(default)/documents/settings/app).data.adminUids;
+    }
+
+    // Check if user owns the object (by UID in path or metadata)
+    function isOwner() {
+      return request.auth != null &&
+             (request.auth.uid == resource.metadata.uid ||
+              request.auth.uid == request.resource.metadata.uid);
+    }
+
+    // Check if user is owner or admin
+    function isOwnerOrAdmin() {
+      return isOwner() || isAdmin();
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // NEWSPAPER LOGOS FOLDER (public read, admin write)
+    // ────────────────────────────────────────────────────────────────────────
+
+    match /newspaper_logos/{allPaths=**} {
+      // READ: Allow all (public logos)
+      allow read: if true;
+
+      // WRITE: Allow if authenticated and is admin
+      allow write: if isAdmin();
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // PAYMENT SCREENSHOTS FOLDER (owner or admin)
+    // ────────────────────────────────────────────────────────────────────────
+
+    match /payment_screenshots/{uid}/{allPaths=**} {
+      // READ: Allow if authenticated and is owner or admin
+      allow read: if isOwnerOrAdmin();
+
+      // WRITE: Allow if authenticated and UID matches path
+      allow write: if isAuthenticated() && request.auth.uid == uid;
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // USER UPLOADS FOLDER (owner or admin)
+    // ────────────────────────────────────────────────────────────────────────
+
+    match /user_uploads/{uid}/{allPaths=**} {
+      // READ: Allow if authenticated and is owner or admin
+      allow read: if isOwnerOrAdmin();
+
+      // WRITE: Allow if authenticated and UID matches path
+      allow write: if isAuthenticated() && request.auth.uid == uid;
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // DEFAULT: DENY ALL OTHER ACCESS
+    // ────────────────────────────────────────────────────────────────────────
+
+    match /{allPaths=**} {
+      // DENY all other access by default
+      allow read, write: if false;
+    }
+  }
+}

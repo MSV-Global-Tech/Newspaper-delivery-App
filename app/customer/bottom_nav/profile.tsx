@@ -21,6 +21,7 @@ import * as FileSystem from 'expo-file-system';
 import { Paths, File } from 'expo-file-system';
 import * as MediaLibrary from 'expo-media-library/legacy';
 import { uploadImage } from '../../../database/storageHelper';
+import { TERMS_SECTIONS, PRIVACY_SECTIONS } from '../../../utils/legal';
 import {
   User,
   MapPin,
@@ -49,14 +50,19 @@ import {
 } from 'lucide-react-native';
 import { store } from '../../../utils/store';
 import { updateCustomerBill, deleteUser } from '../../../database/users';
+import { getCurrentAuthUser, reauthenticateCurrentUser, deleteCurrentAuthAccount } from '../../../database/firebase';
 
 export default function ProfileScreen() {
   const [user, setUser] = useState(store.getUser());
   const [deliveries, setDeliveries] = useState(store.getDeliveries());
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [isTermsModalOpen, setIsTermsModalOpen] = useState(false);
-  const [appVersion, setAppVersion] = useState('1.0.2');
+  const [appVersion, setAppVersion] = useState('1.0.3');
   const [appSettings, setAppSettings] = useState(store.getAppSettings());
+  // Delete-account confirmation (password re-auth)
+  const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deleteLoading, setDeleteLoading] = useState(false);
 
   // Editable fields in modal
   const [editName, setEditName] = useState('');
@@ -223,6 +229,55 @@ export default function ProfileScreen() {
     ]);
   };
 
+  // Deletes all Firestore data, then the Firebase Auth login account (so the
+  // email is freed and can be used to sign up again — no stuck account).
+  const finalizeDeleteAccount = async () => {
+    if (!user?.phone) {
+      Alert.alert('Error', 'User not logged in. Please login again.');
+      return;
+    }
+
+    // Data first (we are still authenticated and allowed to delete it)...
+    await deleteUser(user.phone);
+
+    // ...then the login account itself.
+    await deleteCurrentAuthAccount();
+
+    store.setUser(null);
+    setTimeout(() => {
+      if (router.canGoBack()) {
+        router.replace('/customer/login');
+      }
+    }, 100);
+
+    Alert.alert('Account Deleted', 'Your account has been permanently deleted.');
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deletePassword) {
+      Alert.alert('Error', 'Please enter your password.');
+      return;
+    }
+    setDeleteLoading(true);
+    // Re-authenticate first: Firebase only allows deleting the account after a
+    // recent login. Doing it before deleting data avoids a half-deleted state.
+    const reauth = await reauthenticateCurrentUser(deletePassword);
+    if (!reauth.ok) {
+      setDeleteLoading(false);
+      Alert.alert('Error', 'Incorrect password. Please try again.');
+      return;
+    }
+    try {
+      await finalizeDeleteAccount();
+      setIsDeleteModalOpen(false);
+      setDeletePassword('');
+    } catch (error: any) {
+      Alert.alert('Error', error.message || 'Failed to delete account. Please try again.');
+    } finally {
+      setDeleteLoading(false);
+    }
+  };
+
   const handleDeleteAccount = () => {
     Alert.alert(
       'Delete Account',
@@ -232,29 +287,16 @@ export default function ProfileScreen() {
         {
           text: 'Delete',
           style: 'destructive',
-          onPress: async () => {
-            try {
-              if (!user?.phone) {
-                Alert.alert('Error', 'User not logged in. Please login again.');
-                return;
-              }
-
-              // Delete user data from database
-              await deleteUser(user.phone);
-
-              // Clear local store
-              store.setUser(null);
-
-              // Navigate to login
-              setTimeout(() => {
-                if (router.canGoBack()) {
-                  router.replace('/customer/login');
-                }
-              }, 100);
-
-              Alert.alert('Account Deleted', 'Your account has been permanently deleted.');
-            } catch (error: any) {
-              Alert.alert('Error', error.message || 'Failed to delete account. Please try again.');
+          onPress: () => {
+            // If there is a login account, confirm the password so we can also
+            // remove the email from Firebase Auth.
+            if (getCurrentAuthUser()) {
+              setDeletePassword('');
+              setIsDeleteModalOpen(true);
+            } else {
+              finalizeDeleteAccount().catch((error: any) =>
+                Alert.alert('Error', error?.message || 'Failed to delete account. Please try again.')
+              );
             }
           },
         },
@@ -643,7 +685,7 @@ export default function ProfileScreen() {
         </TouchableOpacity>
 
         <View style={{ alignItems: 'center', marginTop: 20 }}>
-          <Text style={styles.versionFooter}>Newspaper Delivery • v1.0.2</Text>
+          <Text style={styles.versionFooter}>Newspaper Delivery • v1.0.3</Text>
           <Text style={{ fontSize: 11, color: '#64748B', fontWeight: '800', marginTop: 4 }}>
             Developed by MSV Global Tech
           </Text>
@@ -782,7 +824,7 @@ export default function ProfileScreen() {
             <View style={styles.modalHeader}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <Shield size={18} color="#2563EB" />
-                <Text style={styles.modalTitle}>Terms & Conditions</Text>
+                <Text style={styles.modalTitle}>Terms & Privacy</Text>
               </View>
               <TouchableOpacity
                 style={styles.modalCloseBtn}
@@ -793,29 +835,21 @@ export default function ProfileScreen() {
               </TouchableOpacity>
             </View>
             <ScrollView showsVerticalScrollIndicator={false}>
-              <Text style={{ fontSize: 15, fontWeight: '800', color: '#0F172A', marginBottom: 6 }}>1. Acceptance of Terms</Text>
-              <Text style={{ fontSize: 13, color: '#475569', lineHeight: 20, marginBottom: 16 }}>By accessing and using the Newspaper Delivery application, you agree to comply with and be bound by these terms and conditions.</Text>
+              <Text style={{ fontSize: 15, fontWeight: '800', color: '#0F172A', marginBottom: 10 }}>Terms & Conditions</Text>
+              {TERMS_SECTIONS.map((sec, i) => (
+                <View key={`t-${i}`} style={{ marginBottom: 14 }}>
+                  <Text style={{ fontSize: 14, fontWeight: '800', color: '#0F172A', marginBottom: 4 }}>{i + 1}. {sec.title}</Text>
+                  <Text style={{ fontSize: 13, color: '#475569', lineHeight: 20 }}>{sec.body}</Text>
+                </View>
+              ))}
 
-              <Text style={{ fontSize: 15, fontWeight: '800', color: '#0F172A', marginBottom: 6 }}>2. Account Registration</Text>
-              <Text style={{ fontSize: 13, color: '#475569', lineHeight: 20, marginBottom: 16 }}>You must register with a valid 10-digit Indian phone number (starting with 6, 7, 8, or 9), a valid email address, your full name, and delivery address. Phone numbers are used as unique identifiers for your account.</Text>
-
-              <Text style={{ fontSize: 15, fontWeight: '800', color: '#0F172A', marginBottom: 6 }}>3. Subscription Process</Text>
-              <Text style={{ fontSize: 13, color: '#475569', lineHeight: 20, marginBottom: 16 }}>To subscribe to a newspaper, you must first contact the owner via phone or WhatsApp. After confirming delivery details with the owner, you can proceed to pay a one-time subscription fee of ₹50 via Razorpay. All payments are processed securely through Razorpay.</Text>
-
-              <Text style={{ fontSize: 15, fontWeight: '800', color: '#0F172A', marginBottom: 6 }}>4. Deliveries</Text>
-              <Text style={{ fontSize: 13, color: '#475569', lineHeight: 20, marginBottom: 16 }}>Newspaper deliveries are typically completed between 5:30 AM and 7:00 AM daily. We are not responsible for delays caused by extreme weather, strikes, or supply chain issues. Delivery arrangements are confirmed directly with the owner.</Text>
-
-              <Text style={{ fontSize: 15, fontWeight: '800', color: '#0F172A', marginBottom: 6 }}>5. Payments & Refunds</Text>
-              <Text style={{ fontSize: 13, color: '#475569', lineHeight: 20, marginBottom: 16 }}>The ₹50 subscription fee is a one-time payment processed through Razorpay. Once paid, this fee is non-refundable. Any disputes regarding payments should be raised with Razorpay directly.</Text>
-
-              <Text style={{ fontSize: 15, fontWeight: '800', color: '#0F172A', marginBottom: 6 }}>6. Privacy Policy</Text>
-              <Text style={{ fontSize: 13, color: '#475569', lineHeight: 20, marginBottom: 16 }}>We collect your name, phone number, email, address, and GPS location for delivery purposes. Your data is stored securely in Firebase Firestore. We do not share your personal information with third parties for marketing purposes. Payment information is processed by Razorpay and is not stored on our servers.</Text>
-
-              <Text style={{ fontSize: 15, fontWeight: '800', color: '#0F172A', marginBottom: 6 }}>7. Contact Information</Text>
-              <Text style={{ fontSize: 13, color: '#475569', lineHeight: 20, marginBottom: 16 }}>For support, billing inquiries, or delivery issues, please contact us at 9972505709 or via email at support@newspaperdelivery.com.</Text>
-
-              <Text style={{ fontSize: 15, fontWeight: '800', color: '#0F172A', marginBottom: 6 }}>8. Governing Law</Text>
-              <Text style={{ fontSize: 13, color: '#475569', lineHeight: 20, marginBottom: 16 }}>These terms and conditions are governed by the laws of India. Any disputes shall be subject to the exclusive jurisdiction of the courts in India.</Text>
+              <Text style={{ fontSize: 15, fontWeight: '800', color: '#0F172A', marginTop: 12, marginBottom: 10 }}>Privacy Policy</Text>
+              {PRIVACY_SECTIONS.map((sec, i) => (
+                <View key={`p-${i}`} style={{ marginBottom: 14 }}>
+                  <Text style={{ fontSize: 14, fontWeight: '800', color: '#0F172A', marginBottom: 4 }}>{i + 1}. {sec.title}</Text>
+                  <Text style={{ fontSize: 13, color: '#475569', lineHeight: 20 }}>{sec.body}</Text>
+                </View>
+              ))}
             </ScrollView>
             <View style={{ paddingTop: 16, borderTopWidth: 1, borderTopColor: '#F1F5F9', marginTop: 10 }}>
               <TouchableOpacity
@@ -938,6 +972,81 @@ export default function ProfileScreen() {
             )}
           </View>
         </View>
+      </Modal>
+
+      {/* ── DELETE ACCOUNT CONFIRMATION MODAL ── */}
+      <Modal
+        visible={isDeleteModalOpen}
+        animationType="slide"
+        transparent={true}
+        onRequestClose={() => setIsDeleteModalOpen(false)}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={styles.modalOverlay}
+        >
+          <View style={styles.modalContent}>
+            <View style={styles.modalHeader}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <Shield size={18} color="#DC2626" />
+                <Text style={styles.modalTitle}>Confirm Deletion</Text>
+              </View>
+              <TouchableOpacity
+                style={styles.modalCloseBtn}
+                onPress={() => {
+                  setIsDeleteModalOpen(false);
+                  setDeletePassword('');
+                }}
+                activeOpacity={0.7}
+              >
+                <X size={18} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+
+            <Text style={{ fontSize: 13, color: '#64748B', lineHeight: 19, marginBottom: 14 }}>
+              For security, enter your account password to permanently delete your account and all your data.
+            </Text>
+
+            <View style={styles.modalFieldGroup}>
+              <Text style={styles.modalLabel}>Password</Text>
+              <View style={[styles.modalInputRow, { marginBottom: 0 }]}>
+                <TextInput
+                  style={styles.modalTextInput}
+                  value={deletePassword}
+                  onChangeText={setDeletePassword}
+                  placeholder="Enter your password"
+                  placeholderTextColor="#94A3B8"
+                  secureTextEntry
+                  autoCapitalize="none"
+                  autoFocus
+                />
+              </View>
+            </View>
+
+            <View style={styles.modalActionRow}>
+              <TouchableOpacity
+                style={styles.modalCancelBtn}
+                onPress={() => {
+                  setIsDeleteModalOpen(false);
+                  setDeletePassword('');
+                }}
+                activeOpacity={0.8}
+                disabled={deleteLoading}
+              >
+                <Text style={styles.modalCancelText}>Cancel</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[styles.modalDoneBtn, { backgroundColor: '#DC2626', shadowColor: '#DC2626' }]}
+                onPress={handleConfirmDelete}
+                activeOpacity={0.85}
+                disabled={deleteLoading}
+              >
+                <Text style={styles.modalDoneText}>{deleteLoading ? 'Deleting...' : 'Delete Account'}</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
       </Modal>
 
     </SafeAreaView>

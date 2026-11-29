@@ -6,8 +6,8 @@
 export { db } from './firebase';
 export { listenDeliveries, addDelivery, seedDeliveries } from './deliveries';
 export type { DeliveryDoc } from './deliveries';
-export { saveUser, fetchUser, fetchUserByEmail, listUsers, listenUsers, updateUser, deleteUser, listenUser, updateCustomerBill } from './users';
-export type { UserDoc } from './users';
+export { saveUser, fetchUser, listUsers, listenUsers, updateUser, deleteUser, listenUser, updateCustomerBill, fetchPublicLoginLookup, findPublicLoginLookupByEmail, createPublicLoginLookup, deletePublicLoginLookup } from './users';
+export type { UserDoc, PublicLoginLookupDoc } from './users';
 export { listenPapers, addPaper, updatePaper, deletePaper, seedPapers } from './papers';
 export type { NewspaperDoc } from './papers';
 export {
@@ -36,5 +36,8 @@ export {
   listenVendor,
   updateVendor,
   deleteVendor,
+  createPublicVendorLookup,
+  fetchPublicVendorLookup,
+  deletePublicVendorLookup,
 } from './vendors';
-export type { VendorDoc, VendorPayment } from './vendors';
+export type { VendorDoc, VendorPayment, PublicVendorLookupDoc } from './vendors';

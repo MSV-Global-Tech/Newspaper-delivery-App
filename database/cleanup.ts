@@ -10,8 +10,9 @@
  * - Can be automated with Cloud Functions (Blaze plan)
  */
 
-import { collection, getDocs, query, where, doc, updateDoc, deleteDoc } from 'firebase/firestore';
 import { db } from './firebase';
+import { deleteUser } from './users';
+import { deleteVendor } from './vendors';
 
 const SCREENSHOT_RETENTION_DAYS = 30;
 
@@ -65,18 +66,18 @@ async function cleanupBillScreenshots(): Promise<{ cleaned: number; errors: numb
   let errors = 0;
 
   try {
-    const usersSnapshot = await getDocs(collection(db, 'users'));
+    const usersSnapshot = await db.collection('users').get();
 
     for (const userDoc of usersSnapshot.docs) {
       try {
         const userData = userDoc.data();
-        
+
         if (!userData.bills || !Array.isArray(userData.bills)) continue;
 
         let needsUpdate = false;
         const updatedBills = userData.bills.map((bill: any) => {
           const billDate = getDateFromTimestamp(bill.date);
-          
+
           if (!billDate) return bill;
 
           // Check if bill is older than 30 days
@@ -86,12 +87,12 @@ async function cleanupBillScreenshots(): Promise<{ cleaned: number; errors: numb
             needsUpdate = true;
             return { ...bill, paymentProof: null };
           }
-          
+
           return bill;
         });
 
         if (needsUpdate) {
-          await updateDoc(doc(db, 'users', userDoc.id), { bills: updatedBills });
+          await db.collection('users').doc(userDoc.id).update({ bills: updatedBills });
         }
       } catch (error) {
         console.error(`[Cleanup] Error processing user ${userDoc.id}:`, error);
@@ -114,7 +115,7 @@ async function cleanupPaymentScreenshots(): Promise<{ cleaned: number; errors: n
   let errors = 0;
 
   try {
-    const paymentsSnapshot = await getDocs(collection(db, 'payments'));
+    const paymentsSnapshot = await db.collection('payments').get();
 
     for (const paymentDoc of paymentsSnapshot.docs) {
       try {
@@ -135,7 +136,7 @@ async function cleanupPaymentScreenshots(): Promise<{ cleaned: number; errors: n
 
           // Apply updates if any fields to remove
           if (Object.keys(updates).length > 0) {
-            await updateDoc(doc(db, 'payments', paymentDoc.id), updates);
+            await db.collection('payments').doc(paymentDoc.id).update(updates);
             console.log(`[Cleanup] Removed screenshot from payment ${paymentDoc.id} (dated ${paymentDate.toISOString()})`);
           }
         }
@@ -170,17 +171,17 @@ export async function getStorageUsage(): Promise<{
 
   try {
     // Your app stores bills in users collection
-    const usersSnapshot = await getDocs(collection(db, 'users'));
-    
+    const usersSnapshot = await db.collection('users').get();
+
     for (const userDoc of usersSnapshot.docs) {
       const userData = userDoc.data();
-      
+
       // Count bills from users.bills[] array
       if (userData.bills && Array.isArray(userData.bills)) {
         totalBills += userData.bills.length;
         billsWithScreenshots += userData.bills.filter((bill: any) => bill.paymentProof).length;
       }
-      
+
       // Count payments from users.paymentHistory[] array
       if (userData.paymentHistory && Array.isArray(userData.paymentHistory)) {
         totalPayments += userData.paymentHistory.length;
@@ -189,9 +190,9 @@ export async function getStorageUsage(): Promise<{
     }
 
     // Also check payments collection (for subscription payments)
-    const paymentsSnapshot = await getDocs(collection(db, 'payments'));
+    const paymentsSnapshot = await db.collection('payments').get();
     totalPayments += paymentsSnapshot.size;
-    paymentsWithScreenshots += paymentsSnapshot.docs.filter(doc => doc.data().screenshotUrl).length;
+    paymentsWithScreenshots += paymentsSnapshot.docs.filter((doc: any) => doc.data().screenshotUrl).length;
   } catch (error) {
     console.error('[Cleanup] Error getting storage usage:', error);
   }
@@ -275,10 +276,10 @@ export async function getCleanupStats(): Promise<{
 
   try {
     // Check users.bills[] array
-    const usersSnapshot = await getDocs(collection(db, 'users'));
+    const usersSnapshot = await db.collection('users').get();
     for (const userDoc of usersSnapshot.docs) {
       const userData = userDoc.data();
-      
+
       if (userData.bills && Array.isArray(userData.bills)) {
         for (const bill of userData.bills) {
           const billDate = getDateFromTimestamp(bill.date);
@@ -287,7 +288,7 @@ export async function getCleanupStats(): Promise<{
           }
         }
       }
-      
+
       if (userData.paymentHistory && Array.isArray(userData.paymentHistory)) {
         for (const payment of userData.paymentHistory) {
           const paymentDate = getDateFromTimestamp(payment.date);
@@ -299,11 +300,11 @@ export async function getCleanupStats(): Promise<{
     }
 
     // Also check payments collection (for subscription payments)
-    const paymentsSnapshot = await getDocs(collection(db, 'payments'));
+    const paymentsSnapshot = await db.collection('payments').get();
     for (const paymentDoc of paymentsSnapshot.docs) {
       const paymentData = paymentDoc.data();
       const paymentDate = getDateFromTimestamp(paymentData.createdAt);
-      
+
       if (paymentDate && isScreenshotOld(paymentDate) && paymentData.screenshotUrl) {
         paymentsOlderThan30Days++;
       }
@@ -331,28 +332,27 @@ export async function getCleanupStats(): Promise<{
  */
 export async function cleanupBillScreenshot(userPhone: string, billId: string): Promise<boolean> {
   try {
-    const userDoc = await getDocs(collection(db, 'users'));
-    const user = userDoc.docs.find(doc => doc.id === userPhone);
-    
-    if (!user) {
+    const userDoc = await db.collection('users').doc(userPhone).get();
+
+    if (!userDoc.exists) {
       console.error(`[Cleanup] User ${userPhone} not found`);
       return false;
     }
-    
-    const userData = user.data();
-    if (!userData.bills || !Array.isArray(userData.bills)) {
+
+    const userData = userDoc.data();
+    if (!userData || !userData.bills || !Array.isArray(userData.bills)) {
       console.error(`[Cleanup] No bills found for user ${userPhone}`);
       return false;
     }
-    
+
     const updatedBills = userData.bills.map((bill: any) => {
       if (bill.id === billId) {
         return { ...bill, paymentProof: null };
       }
       return bill;
     });
-    
-    await updateDoc(doc(db, 'users', userPhone), { bills: updatedBills });
+
+    await db.collection('users').doc(userPhone).update({ bills: updatedBills });
     console.log(`[Cleanup] Manually cleaned bill ${billId} for user ${userPhone}`);
     return true;
   } catch (error) {
@@ -368,4 +368,277 @@ export function setRetentionDays(days: number): void {
   // This would need to be stored in config/environment
   console.log(`[Cleanup] Retention period set to ${days} days`);
   // For now, just log it - you can make this configurable later
+}
+
+/**
+ * Get inactive users statistics (users who haven't logged in for X days)
+ */
+export async function getInactiveUsersStats(daysInactive: number = 365): Promise<{
+  totalInactive: number;
+  totalDeliveries: number;
+  totalPayments: number;
+  storageToFreeMB: number;
+  cutoffDate: Date;
+}> {
+  const cutoff = new Date();
+  cutoff.setDate(cutoff.getDate() - daysInactive);
+
+  let totalInactive = 0;
+  let totalDeliveries = 0;
+  let totalPayments = 0;
+
+  try {
+    const usersSnapshot = await db.collection('users').get();
+
+    for (const userDoc of usersSnapshot.docs) {
+      const userData = userDoc.data();
+      const lastLoginAt = getDateFromTimestamp(userData.lastLoginAt || userData.createdAt);
+
+      // Check if user is inactive (no login for X days)
+      if (lastLoginAt && lastLoginAt < cutoff) {
+        totalInactive++;
+
+        // Count deliveries for this user
+        const deliveriesSnapshot = await db.collection('deliveries').doc(userDoc.id).collection('newspaper').get();
+        totalDeliveries += deliveriesSnapshot.size;
+
+        // Count payments for this user
+        const paymentsSnapshot = await db.collection('payments').where('customerPhone', '==', userDoc.id).get();
+        totalPayments += paymentsSnapshot.size;
+      }
+    }
+  } catch (error) {
+    console.error('[Cleanup] Error getting inactive users stats:', error);
+  }
+
+  // Estimate storage to free (screenshot uploads ~300KB each)
+  const storageToFreeMB = Math.round((totalInactive * 0.3) + (totalPayments * 0.3));
+
+  return {
+    totalInactive,
+    totalDeliveries,
+    totalPayments,
+    storageToFreeMB,
+    cutoffDate: cutoff,
+  };
+}
+
+/**
+ * Get inactive vendors statistics (vendors who haven't logged in for X days)
+ */
+export async function getInactiveVendorsStats(daysInactive: number = 365): Promise<{
+  totalInactive: number;
+  totalBills: number;
+  totalPayments: number;
+  storageToFreeMB: number;
+  cutoffDate: Date;
+}> {
+  const cutoff = new Date();
+  cutoff.setDate(cutoff.getDate() - daysInactive);
+
+  let totalInactive = 0;
+  let totalBills = 0;
+  let totalPayments = 0;
+
+  try {
+    const vendorsSnapshot = await db.collection('vendors').get();
+
+    for (const vendorDoc of vendorsSnapshot.docs) {
+      const vendorData = vendorDoc.data();
+      const lastLoginAt = getDateFromTimestamp(vendorData.lastLoginAt || vendorData.createdAt);
+
+      // Check if vendor is inactive (no login for X days)
+      if (lastLoginAt && lastLoginAt < cutoff) {
+        totalInactive++;
+
+        // Count bills for this vendor
+        if (vendorData.bills && Array.isArray(vendorData.bills)) {
+          totalBills += vendorData.bills.length;
+        }
+
+        // Count payments for this vendor
+        if (vendorData.paymentHistory && Array.isArray(vendorData.paymentHistory)) {
+          totalPayments += vendorData.paymentHistory.length;
+        }
+      }
+    }
+  } catch (error) {
+    console.error('[Cleanup] Error getting inactive vendors stats:', error);
+  }
+
+  // Estimate storage to free (screenshot uploads ~300KB each)
+  const storageToFreeMB = Math.round((totalInactive * 0.3) + (totalPayments * 0.3));
+
+  return {
+    totalInactive,
+    totalBills,
+    totalPayments,
+    storageToFreeMB,
+    cutoffDate: cutoff,
+  };
+}
+
+/**
+ * Cleanup inactive users (users who haven't logged in for X days)
+ * WARNING: This permanently deletes user data!
+ */
+export async function cleanupInactiveUsers(daysInactive: number = 365): Promise<{
+  success: boolean;
+  usersDeleted: number;
+  deliveriesDeleted: number;
+  paymentsDeleted: number;
+  lookupsDeleted: number;
+  totalDeleted: number;
+  errors: number;
+  message: string;
+}> {
+  console.log(`[Cleanup] Starting inactive user cleanup (${daysInactive} days)...`);
+
+  const cutoff = new Date();
+  cutoff.setDate(cutoff.getDate() - daysInactive);
+
+  let usersDeleted = 0;
+  let deliveriesDeleted = 0;
+  let paymentsDeleted = 0;
+  let lookupsDeleted = 0;
+  let errors = 0;
+
+  try {
+    const usersSnapshot = await db.collection('users').get();
+
+    for (const userDoc of usersSnapshot.docs) {
+      try {
+        const userData = userDoc.data();
+        const lastLoginAt = getDateFromTimestamp(userData.lastLoginAt || userData.createdAt);
+
+        // Check if user is inactive (no login for X days)
+        if (lastLoginAt && lastLoginAt < cutoff) {
+          console.log(`[Cleanup] Deleting inactive user ${userDoc.id} (last login: ${lastLoginAt.toISOString()})`);
+
+          // Count the related data first (for the summary), then delete everything
+          // through the single shared customer delete path (deleteUser), so this
+          // removes the same data as the profile / admin "Delete user" actions.
+          for (const category of ['newspaper', 'milk', 'watercan']) {
+            const deliveriesSnapshot = await db.collection('deliveries').doc(userDoc.id).collection(category).get();
+            deliveriesDeleted += deliveriesSnapshot.size;
+          }
+
+          const paymentsSnapshot = await db.collection('payments').where('customerPhone', '==', userDoc.id).get();
+          paymentsDeleted += paymentsSnapshot.size;
+
+          const lookupSnap = await db.collection('publicLoginLookup').doc(userDoc.id).get();
+          if (lookupSnap.exists) lookupsDeleted++;
+
+          await deleteUser(userDoc.id);
+          usersDeleted++;
+        }
+      } catch (error) {
+        console.error(`[Cleanup] Error processing user ${userDoc.id}:`, error);
+        errors++;
+      }
+    }
+  } catch (error) {
+    console.error('[Cleanup] Error fetching users:', error);
+    errors++;
+  }
+
+  const totalDeleted = usersDeleted + deliveriesDeleted + paymentsDeleted + lookupsDeleted;
+  const message = usersDeleted > 0
+    ? `Successfully deleted ${usersDeleted} inactive users, ${deliveriesDeleted} deliveries, ${paymentsDeleted} payments, ${lookupsDeleted} lookups`
+    : 'No inactive users found to delete';
+
+  console.log(`[Cleanup] Complete: ${message}`);
+
+  return {
+    success: errors === 0,
+    usersDeleted,
+    deliveriesDeleted,
+    paymentsDeleted,
+    lookupsDeleted,
+    totalDeleted,
+    errors,
+    message,
+  };
+}
+
+/**
+ * Cleanup inactive vendors (vendors who haven't logged in for X days)
+ * WARNING: This permanently deletes vendor data!
+ */
+export async function cleanupInactiveVendors(daysInactive: number = 365): Promise<{
+  success: boolean;
+  vendorsDeleted: number;
+  billsDeleted: number;
+  paymentsDeleted: number;
+  lookupsDeleted: number;
+  totalDeleted: number;
+  errors: number;
+  message: string;
+}> {
+  console.log(`[Cleanup] Starting inactive vendor cleanup (${daysInactive} days)...`);
+
+  const cutoff = new Date();
+  cutoff.setDate(cutoff.getDate() - daysInactive);
+
+  let vendorsDeleted = 0;
+  let billsDeleted = 0;
+  let paymentsDeleted = 0;
+  let lookupsDeleted = 0;
+  let errors = 0;
+
+  try {
+    const vendorsSnapshot = await db.collection('vendors').get();
+
+    for (const vendorDoc of vendorsSnapshot.docs) {
+      try {
+        const vendorData = vendorDoc.data();
+        const lastLoginAt = getDateFromTimestamp(vendorData.lastLoginAt || vendorData.createdAt);
+
+        // Check if vendor is inactive (no login for X days)
+        if (lastLoginAt && lastLoginAt < cutoff) {
+          console.log(`[Cleanup] Deleting inactive vendor ${vendorDoc.id} (last login: ${lastLoginAt.toISOString()})`);
+
+          // Count the related data first (for the summary), then delete through the
+          // single shared vendor delete path (deleteVendor), so the vendor document
+          // and its public lookup are always removed together.
+          if (vendorData.bills && Array.isArray(vendorData.bills)) {
+            billsDeleted += vendorData.bills.length;
+          }
+          if (vendorData.paymentHistory && Array.isArray(vendorData.paymentHistory)) {
+            paymentsDeleted += vendorData.paymentHistory.length;
+          }
+
+          const lookupSnap = await db.collection('publicVendorLookup').doc(vendorDoc.id).get();
+          if (lookupSnap.exists) lookupsDeleted++;
+
+          await deleteVendor(vendorDoc.id);
+          vendorsDeleted++;
+        }
+      } catch (error) {
+        console.error(`[Cleanup] Error processing vendor ${vendorDoc.id}:`, error);
+        errors++;
+      }
+    }
+  } catch (error) {
+    console.error('[Cleanup] Error fetching vendors:', error);
+    errors++;
+  }
+
+  const totalDeleted = vendorsDeleted + billsDeleted + paymentsDeleted + lookupsDeleted;
+  const message = vendorsDeleted > 0
+    ? `Successfully deleted ${vendorsDeleted} inactive vendors, ${billsDeleted} bills, ${paymentsDeleted} payments, ${lookupsDeleted} lookups`
+    : 'No inactive vendors found to delete';
+
+  console.log(`[Cleanup] Complete: ${message}`);
+
+  return {
+    success: errors === 0,
+    vendorsDeleted,
+    billsDeleted,
+    paymentsDeleted,
+    lookupsDeleted,
+    totalDeleted,
+    errors,
+    message,
+  };
 }

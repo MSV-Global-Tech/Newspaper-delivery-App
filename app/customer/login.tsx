@@ -16,12 +16,12 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { router } from 'expo-router';
-import { MapPin, RefreshCw, Mail, Lock, Eye, EyeOff, Phone, User, CheckCircle } from 'lucide-react-native';
+import { MapPin, RefreshCw, Mail, Lock, Eye, EyeOff, Phone, User, CheckCircle, X } from 'lucide-react-native';
 import * as Location from 'expo-location';
 import { store } from '../../utils/store';
-import { fetchUser, updateUser, fetchUserByEmail, saveUser } from '../../database';
-import { hashPassword, verifyPassword } from '../../utils/passwordHash';
-import auth from '@react-native-firebase/auth';
+import { fetchUser, updateUser, saveUser, fetchPublicLoginLookup, findPublicLoginLookupByEmail, createPublicLoginLookup } from '../../database';
+import { getAuthInstance } from '../../database/firebase';
+import { TERMS_SECTIONS, PRIVACY_SECTIONS } from '../../utils/legal';
 
 const BLUE = '#2563EB';
 const BLUE_DARK = '#1D4ED8';
@@ -46,12 +46,13 @@ export default function LoginScreen() {
   const [loading, setLoading] = useState(false);
   const [toast, setToast] = useState<{ msg: string; ok: boolean } | null>(null);
   const [forgotPasswordModalVisible, setForgotPasswordModalVisible] = useState(false);
-  const [resetPhone, setResetPhone] = useState('');
-  const [newPassword, setNewPassword] = useState('');
+  const [resetEmail, setResetEmail] = useState('');
   const [resetLoading, setResetLoading] = useState(false);
+  const [legalDoc, setLegalDoc] = useState<'terms' | 'privacy' | null>(null);
   const [isDetectingLocation, setIsDetectingLocation] = useState(false);
   const [locationDetected, setLocationDetected] = useState(false);
   const [locationCoords, setLocationCoords] = useState<{ latitude: number; longitude: number } | null>(null);
+  const [detectedLocation, setDetectedLocation] = useState<string | null>(null);
 
   const showToast = (msg: string, ok = true) => {
     setToast({ msg, ok });
@@ -157,6 +158,10 @@ export default function LoginScreen() {
             
             // Set full address
             setAddress(fullAddress);
+
+            // Keep only the detected address string, stored separately so it
+            // survives even if the customer edits the typed address afterwards.
+            setDetectedLocation(fullAddress);
             
             setLocationDetected(true);
             showToast('Location detected! You can edit the address if needed.');
@@ -191,32 +196,37 @@ export default function LoginScreen() {
   };
 
   const handleResetPassword = async () => {
-    const phoneRegex = /^[6-9]\d{9}$/;
-    if (!resetPhone || !phoneRegex.test(resetPhone)) {
-      showToast('Please enter a valid 10-digit Indian phone number', false);
-      return;
-    }
-    if (!newPassword || newPassword.length < 6) {
-      showToast('Password must be at least 6 characters', false);
+    const emailRegex = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
+    const trimmedEmail = resetEmail.trim();
+    if (!trimmedEmail || !emailRegex.test(trimmedEmail)) {
+      showToast('Please enter a valid email address', false);
       return;
     }
 
     setResetLoading(true);
     try {
-      const user = await fetchUser(resetPhone);
-      if (!user) {
-        showToast('No account found with this phone number', false);
+      // Check the email was actually used at signup (lookup is world-readable)
+      let lookupData = await findPublicLoginLookupByEmail(trimmedEmail);
+      if (!lookupData && trimmedEmail !== trimmedEmail.toLowerCase()) {
+        // Stored emails may be lowercase; retry to avoid a case-only mismatch
+        lookupData = await findPublicLoginLookupByEmail(trimmedEmail.toLowerCase());
+      }
+      if (!lookupData) {
+        showToast('No account found with this email', false);
         setResetLoading(false);
         return;
       }
 
-      // Hash the new password before storing (SECURE)
-      const hashedPassword = await hashPassword(newPassword);
-      await updateUser(resetPhone, { password: hashedPassword });
-      showToast('Password reset successfully!');
-      setForgotPasswordModalVisible(false);
-      setResetPhone('');
-      setNewPassword('');
+      // Email matched — send the Firebase Auth password reset email
+      try {
+        await getAuthInstance()?.sendPasswordResetEmail(lookupData.email);
+        showToast('Password reset email sent!');
+        setForgotPasswordModalVisible(false);
+        setResetEmail('');
+      } catch (firebaseError: any) {
+        console.error('Firebase Auth password reset error:', firebaseError.code, firebaseError.message);
+        showToast('Failed to send password reset email', false);
+      }
     } catch (error) {
       showToast('Failed to reset password', false);
     } finally {
@@ -248,9 +258,11 @@ export default function LoginScreen() {
     }
     
     // Phone validation - exactly 10 digits, India only
+    // Intentionally does not reveal which leading digits are allowed, so the
+    // message cannot be used as a hint to guess a number that passes validation.
     const phoneRegex = /^[6-9]\d{9}$/;
     if (!phone || !phoneRegex.test(phone)) {
-      showToast('Please enter a valid 10-digit Indian phone number (starting with 6, 7, 8, or 9)', false);
+      showToast('Please enter a valid number', false);
       return false;
     }
     
@@ -304,145 +316,138 @@ export default function LoginScreen() {
       if (isLogin) {
         // Step 1: Login with phone + password (current system)
         const authPhone = phone.trim();
-        const userByPhone = await fetchUser(authPhone);
 
-        if (!userByPhone) {
+        // Step 2: Get email from public lookup (minimal data, no sensitive info)
+        const lookupData = await fetchPublicLoginLookup(authPhone);
+
+        if (!lookupData) {
           showToast('No account found with this phone number', false);
           setLoading(false);
           return;
         }
 
-        // Verify password using hash comparison
-        const passwordMatch = await verifyPassword(password, userByPhone.password || '');
-        if (!passwordMatch) {
-          showToast('Wrong password', false);
-          setLoading(false);
-          return;
-        }
-
-        // Step 2: Authenticate with Firebase using email (for security token)
-        if (userByPhone.email) {
+        // Step 3: Authenticate with Firebase using email (for security token)
+        if (lookupData.email) {
           try {
-            console.log('Attempting Firebase Auth with email:', userByPhone.email);
-            await auth().signInWithEmailAndPassword(userByPhone.email, password);
+            console.log('Attempting Firebase Auth with email:', lookupData.email);
+            const authResult = await getAuthInstance()?.signInWithEmailAndPassword(lookupData.email, password);
             console.log('Firebase Auth successful');
+
+            // Step 4: Now read user document (authenticated, UID-based security)
+            const userByPhone = await fetchUser(authPhone);
+
+            if (!userByPhone) {
+              showToast('Account data not found', false);
+              setLoading(false);
+              return;
+            }
+
+            // Store UID in user document for security (if not already set)
+            if (authResult?.user?.uid && !userByPhone.uid) {
+              await updateUser(authPhone, { uid: authResult.user.uid });
+              userByPhone.uid = authResult.user.uid;
+            }
+
+            // Update last login timestamp for inactive user cleanup
+            await updateUser(authPhone, { lastLoginAt: new Date().toISOString() });
+
+            // Step 5: Set user in store
+            store.setUser({
+              name: userByPhone.name,
+              phone: userByPhone.phone ?? '',
+              email: userByPhone.email,
+              address: userByPhone.address,
+              isAdmin: userByPhone.isAdmin || false,
+              customerKind: userByPhone.customerKind ?? 'new',
+              approvalStatus: userByPhone.approvalStatus ?? 'approved',
+            });
+            showToast('Welcome back!');
+
+            // Navigate to home after successful login
+            const user = store.getUser();
+            if (user?.isAdmin) {
+              router.replace('/customer/bottom_nav/admin');
+            } else {
+              router.replace('/customer/bottom_nav/home');
+            }
           } catch (firebaseError: any) {
             console.error('Firebase Auth error:', firebaseError.code, firebaseError.message);
-            
+
             // If Firebase user doesn't exist, create it
             if (firebaseError.code === 'auth/user-not-found' || firebaseError.code === 'auth/invalid-credential') {
               try {
                 console.log('Creating Firebase Auth user...');
-                await auth().createUserWithEmailAndPassword(userByPhone.email, password);
+                await getAuthInstance()?.createUserWithEmailAndPassword(lookupData.email, password);
                 console.log('Firebase Auth user created successfully');
+
+                // Retry login after creating user
+                const authResult2 = await getAuthInstance()?.signInWithEmailAndPassword(lookupData.email, password);
+                const userByPhone = await fetchUser(authPhone);
+
+                if (!userByPhone) {
+                  showToast('Account data not found', false);
+                  setLoading(false);
+                  return;
+                }
+
+                if (authResult2?.user?.uid && !userByPhone.uid) {
+                  await updateUser(authPhone, { uid: authResult2.user.uid });
+                  userByPhone.uid = authResult2.user.uid;
+                }
+
+                // Update last login timestamp for inactive user cleanup
+                await updateUser(authPhone, { lastLoginAt: new Date().toISOString() });
+
+                store.setUser({
+                  name: userByPhone.name,
+                  phone: userByPhone.phone ?? '',
+                  email: userByPhone.email,
+                  address: userByPhone.address,
+                  isAdmin: userByPhone.isAdmin || false,
+                  customerKind: userByPhone.customerKind ?? 'new',
+                  approvalStatus: userByPhone.approvalStatus ?? 'approved',
+                });
+                showToast('Welcome back!');
+
+                const user = store.getUser();
+                if (user?.isAdmin) {
+                  router.replace('/customer/bottom_nav/admin');
+                } else {
+                  router.replace('/customer/bottom_nav/home');
+                }
               } catch (createError: any) {
                 console.error('Firebase Auth create error:', createError.code, createError.message);
-                // If email already in use, this means the Firebase user exists but password doesn't match
-                // This is a critical error - show to user
                 if (createError.code === 'auth/email-already-in-use') {
                   showToast('Email already registered with different password. Please use password reset.', false);
                   setLoading(false);
                   return;
                 }
-                // For other errors, log but continue (Firebase Auth is optional for basic functionality)
                 console.error('Firebase Auth failed, continuing without it');
               }
             } else if (firebaseError.code === 'auth/wrong-password') {
-              showToast('Email password mismatch. Please reset your password.', false);
+              showToast('Wrong password', false);
               setLoading(false);
               return;
             } else {
-              // For other Firebase errors, log but continue
               console.error('Firebase Auth error, continuing without it:', firebaseError.code);
+              showToast('Authentication failed', false);
+              setLoading(false);
+              return;
             }
           }
-        }
-
-        // Step 3: Set user in store
-        store.setUser({
-          name: userByPhone.name,
-          phone: userByPhone.phone ?? '',
-          email: userByPhone.email,
-          address: userByPhone.address,
-          isAdmin: userByPhone.isAdmin || false,
-          customerKind: userByPhone.customerKind ?? 'new',
-          approvalStatus: userByPhone.approvalStatus ?? 'approved',
-        });
-        showToast('Welcome back!');
-
-        // Navigate to home after successful login
-        const user = store.getUser();
-        if (user?.isAdmin) {
-          router.replace('/customer/bottom_nav/admin');
         } else {
-          router.replace('/customer/bottom_nav/home');
+          showToast('Email not found in account', false);
+          setLoading(false);
+          return;
         }
       } else {
-        // Signup: Check if phone number already exists
-        const existingUserByPhone = await fetchUser(phone.trim());
-        
-        // If phone exists and is a vendor (created by admin), update it instead of creating new
-        if (existingUserByPhone && (existingUserByPhone as any).isVendor) {
-          console.log('Vendor record found, updating with email/password');
-          
-          // Update the existing vendor record with email and password
-          const hashedPassword = await hashPassword(password);
-          
-          // Create Firebase Auth user with email + password
-          try {
-            console.log('Creating Firebase Auth user for vendor signup...');
-            await auth().createUserWithEmailAndPassword(email.trim(), password);
-            console.log('Firebase Auth user created successfully');
-          } catch (firebaseError: any) {
-            console.error('Firebase Auth signup error:', firebaseError.code, firebaseError.message);
-            if (firebaseError.code === 'auth/email-already-in-use') {
-              showToast('This email is already registered. Please login.', false);
-              setLoading(false);
-              return;
-            } else if (firebaseError.code === 'auth/weak-password') {
-              showToast('Password is too weak. Use at least 6 characters.', false);
-              setLoading(false);
-              return;
-            } else if (firebaseError.code === 'auth/invalid-email') {
-              showToast('Invalid email address', false);
-              setLoading(false);
-              return;
-            }
-            console.error('Firebase Auth failed, continuing without it');
-          }
+        // Signup: check for an existing account using the PUBLIC lookup only.
+        // The `users` collection cannot be read before Firebase Auth completes,
+        // so reading it here would fail with firestore/permission-denied.
+        const existingLookup = await fetchPublicLoginLookup(phone.trim());
 
-          // Update the vendor record
-          const address = `${houseNo.trim()}, ${area.trim()}, ${city.trim()}-${pincode.trim()}`;
-          const updatedUser = {
-            ...existingUserByPhone,
-            name: name.trim(),
-            email: email.trim(),
-            address: address,
-            password: hashedPassword,
-            approvalStatus: 'approved' as 'approved' | 'pending' | 'rejected',
-          };
-
-          await saveUser(updatedUser);
-          
-          showToast('Vendor account created successfully! Please login.');
-          setPhone(phone.trim());
-          setPassword('');
-          setIsLogin(true);
-          setLoading(false);
-          return;
-        }
-        
-        // If phone exists but is not a vendor, show error
-        if (existingUserByPhone) {
+        if (existingLookup) {
           showToast('An account with this phone number already exists. Please login.', false);
-          setLoading(false);
-          return;
-        }
-
-        // Signup: Check if email already exists
-        const existingUserByEmail = await fetchUserByEmail(email.trim());
-        if (existingUserByEmail) {
-          showToast('An account with this email already exists. Please use a different email.', false);
           setLoading(false);
           return;
         }
@@ -455,48 +460,48 @@ export default function LoginScreen() {
           pincode.trim(),
         ].filter(Boolean).join(', ');
 
-        // Hash password before storing
-        const hashedPassword = await hashPassword(password);
-
         // Create Firebase Auth user with email + password
+        let authUid: string | undefined;
         try {
           console.log('Creating Firebase Auth user for signup...');
-          await auth().createUserWithEmailAndPassword(email.trim(), password);
+          console.log('Email:', email.trim());
+          console.log('Auth instance:', getAuthInstance());
+          const authResult = await getAuthInstance()?.createUserWithEmailAndPassword(email.trim(), password);
           console.log('Firebase Auth user created successfully');
+          authUid = authResult?.user?.uid;
         } catch (firebaseError: any) {
-          console.error('Firebase Auth signup error:', firebaseError.code, firebaseError.message);
-          if (firebaseError.code === 'auth/email-already-in-use') {
-            showToast('This email is already registered. Please login.', false);
-            setLoading(false);
-            return;
-          } else if (firebaseError.code === 'auth/weak-password') {
-            showToast('Password is too weak. Use at least 6 characters.', false);
-            setLoading(false);
-            return;
-          } else if (firebaseError.code === 'auth/invalid-email') {
-            showToast('Invalid email address', false);
-            setLoading(false);
-            return;
-          }
-          // For other errors, continue without Firebase Auth (fallback to phone/password only)
-          console.error('Firebase Auth failed, continuing without it');
+          console.error('Firebase Auth signup error:', firebaseError);
+          console.error('Error code:', firebaseError.code);
+          console.error('Error message:', firebaseError.message);
+          console.error('Full error:', JSON.stringify(firebaseError));
+          // ALWAYS show the full error for debugging
+          const errorMsg = `Auth Error: ${firebaseError.code || 'Unknown'} - ${firebaseError.message || 'Unknown error'}`;
+          showToast(errorMsg, false);
+          setLoading(false);
+          return;
         }
 
         // Create user in Firestore with phone as document ID
+        const isAdminUser = phone.trim() === '9972505709' || phone.trim() === '8123363394';
         const newUser = {
           name: name.trim(),
           phone: phone.trim(),
           email: email.trim(),
           address: fullAddress,
-          password: hashedPassword, // Store HASHED password
-          isAdmin: false,
+          isAdmin: isAdminUser, // Set admin flag for admin phone numbers
           customerKind: (existingCustomer ? 'legacy' : 'new') as 'new' | 'legacy',
           approvalStatus: (existingCustomer ? 'pending' : 'approved') as 'pending' | 'approved',
           createdAt: new Date().toISOString(),
+          lastLoginAt: new Date().toISOString(), // Set initial login timestamp
           location: locationCoords, // Store GPS coordinates for verification
+          detectedLocation: detectedLocation, // Address captured by auto-detect, kept separate from the typed address
+          uid: authUid, // Firebase Auth UID for security
         };
 
         await saveUser(newUser);
+
+        // Create public login lookup document (minimal data - only email)
+        await createPublicLoginLookup(phone.trim(), email.trim(), authUid);
 
         // After signup, switch to login mode with phone number pre-filled
         showToast('Account created! Please login.');
@@ -506,7 +511,7 @@ export default function LoginScreen() {
       }
     } catch (error: any) {
       console.error('Auth error:', error);
-      showToast('Authentication failed. Please try again.', false);
+      showToast(`Error: ${error.message || 'Unknown error'}`, false);
     } finally {
       setLoading(false);
     }
@@ -803,11 +808,11 @@ export default function LoginScreen() {
 
             {/* Terms & Privacy Links */}
             <View style={s.termsContainer}>
-              <TouchableOpacity style={s.termsLink} onPress={() => {}}>
+              <TouchableOpacity style={s.termsLink} onPress={() => setLegalDoc('terms')}>
                 <Text style={s.termsLinkText}>Terms of Service</Text>
               </TouchableOpacity>
               <Text style={s.termsSeparator}>•</Text>
-              <TouchableOpacity style={s.termsLink} onPress={() => {}}>
+              <TouchableOpacity style={s.termsLink} onPress={() => setLegalDoc('privacy')}>
                 <Text style={s.termsLinkText}>Privacy Policy</Text>
               </TouchableOpacity>
               <Text style={s.termsSeparator}>•</Text>
@@ -829,36 +834,20 @@ export default function LoginScreen() {
         <View style={s.modalOverlay}>
           <View style={s.modalCard}>
             <Text style={s.modalTitle}>Reset Password</Text>
-            <Text style={s.modalSubtitle}>Enter your phone number and new password</Text>
+            <Text style={s.modalSubtitle}>Enter the email you used while signing up</Text>
             
-            <Text style={s.label}>Phone Number</Text>
+            <Text style={s.label}>Email</Text>
             <View style={s.inputContainer}>
-              <Phone size={18} color="#9CA3AF" style={s.inputIcon} />
-              <Text style={s.countryCode}>+91</Text>
-              <TextInput
-                style={[s.input, s.phoneInput]}
-                placeholder="10-digit number"
-                placeholderTextColor="#9CA3AF"
-                keyboardType="number-pad"
-                maxLength={10}
-                value={resetPhone}
-                onChangeText={(text) => {
-                  const numericText = text.replace(/[^0-9]/g, '');
-                  setResetPhone(numericText);
-                }}
-              />
-            </View>
-
-            <Text style={s.label}>New Password</Text>
-            <View style={s.inputContainer}>
-              <Lock size={18} color="#9CA3AF" style={s.inputIcon} />
+              <Mail size={18} color="#9CA3AF" style={s.inputIcon} />
               <TextInput
                 style={s.input}
-                placeholder="Min 6 characters"
+                placeholder="you@example.com"
                 placeholderTextColor="#9CA3AF"
-                secureTextEntry
-                value={newPassword}
-                onChangeText={setNewPassword}
+                keyboardType="email-address"
+                autoCapitalize="none"
+                autoCorrect={false}
+                value={resetEmail}
+                onChangeText={setResetEmail}
               />
             </View>
 
@@ -867,8 +856,7 @@ export default function LoginScreen() {
                 style={s.modalCancelBtn}
                 onPress={() => {
                   setForgotPasswordModalVisible(false);
-                  setResetPhone('');
-                  setNewPassword('');
+                  setResetEmail('');
                 }}
               >
                 <Text style={s.modalCancelText}>Cancel</Text>
@@ -885,6 +873,36 @@ export default function LoginScreen() {
                 )}
               </TouchableOpacity>
             </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* ── TERMS & PRIVACY MODAL ── */}
+      <Modal
+        visible={legalDoc !== null}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setLegalDoc(null)}
+      >
+        <View style={s.modalOverlay}>
+          <View style={s.legalCard}>
+            <View style={s.legalHeader}>
+              <Text style={s.legalTitle}>{legalDoc === 'terms' ? 'Terms of Service' : 'Privacy Policy'}</Text>
+              <TouchableOpacity onPress={() => setLegalDoc(null)} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+                <X size={20} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+            <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 16 }}>
+              {(legalDoc === 'terms' ? TERMS_SECTIONS : PRIVACY_SECTIONS).map((sec, i) => (
+                <View key={i} style={{ marginBottom: 14 }}>
+                  <Text style={s.legalHeading}>{i + 1}. {sec.title}</Text>
+                  <Text style={s.legalBody}>{sec.body}</Text>
+                </View>
+              ))}
+            </ScrollView>
+            <TouchableOpacity style={s.legalCloseBtn} onPress={() => setLegalDoc(null)} activeOpacity={0.85}>
+              <Text style={s.legalCloseText}>Close</Text>
+            </TouchableOpacity>
           </View>
         </View>
       </Modal>
@@ -1200,6 +1218,48 @@ const s = StyleSheet.create({
     fontSize: 12,
     color: '#94A3B8',
     marginHorizontal: 4,
+  },
+  legalCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    padding: 20,
+    width: '100%',
+    maxWidth: 420,
+    height: '80%',
+  },
+  legalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 14,
+  },
+  legalTitle: {
+    fontSize: 17,
+    fontWeight: '800',
+    color: '#1E293B',
+  },
+  legalHeading: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: '#0F172A',
+    marginBottom: 4,
+  },
+  legalBody: {
+    fontSize: 13,
+    color: '#475569',
+    lineHeight: 20,
+  },
+  legalCloseBtn: {
+    marginTop: 12,
+    paddingVertical: 12,
+    borderRadius: 10,
+    backgroundColor: '#2563EB',
+    alignItems: 'center',
+  },
+  legalCloseText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '700',
   },
   modalOverlay: {
     flex: 1,

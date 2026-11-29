@@ -3,9 +3,10 @@ import { View, Text, StyleSheet, TouchableOpacity, TextInput, KeyboardAvoidingVi
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { router } from 'expo-router';
 import { ArrowLeft, Lock, User, Store } from 'lucide-react-native';
-import { fetchVendorById, updateVendor } from '../../database/vendors';
+import { fetchVendorById, updateVendor, fetchPublicVendorLookup } from '../../database/vendors';
 import { store } from '../../utils/store';
 import { setSessionUser } from '../../utils/session';
+import { getAuthInstance } from '../../database/firebase';
 
 export default function VendorLoginScreen() {
   const [vendorId, setVendorId] = useState('');
@@ -20,24 +21,70 @@ export default function VendorLoginScreen() {
 
     setLoading(true);
     try {
-      const vendor = await fetchVendorById(vendorId.trim());
-      
-      if (!vendor) {
+      // Step 1: Get vendor data from public lookup (minimal data)
+      const lookupData = await fetchPublicVendorLookup(vendorId.trim());
+
+      if (!lookupData) {
         Alert.alert('Error', 'Invalid vendor ID');
         setLoading(false);
         return;
       }
 
-      // Check secret code (last 4 digits of phone)
-      if (vendor.secretCode !== password.trim()) {
+      // Step 2: Check secret code
+      if (lookupData.secretCode !== password.trim()) {
         Alert.alert('Error', 'Invalid secret code');
+        setLoading(false);
+        return;
+      }
+
+      // Step 3: Firebase Auth if vendor has email (stronger security)
+      if (lookupData.email) {
+        try {
+          console.log('Attempting Firebase Auth for vendor:', lookupData.email);
+          const authResult = await getAuthInstance()?.signInWithEmailAndPassword(lookupData.email, password.trim());
+          console.log('Firebase Auth successful for vendor');
+
+          // Step 4: Now read full vendor document (authenticated, UID-based security)
+          const vendor = await fetchVendorById(vendorId.trim());
+
+          if (!vendor) {
+            Alert.alert('Error', 'Vendor data not found');
+            setLoading(false);
+            return;
+          }
+
+          // Store UID in vendor document for security (if not already set)
+          if (authResult?.user?.uid && !vendor.uid) {
+            await updateVendor(vendor.id, { uid: authResult.user.uid });
+            vendor.uid = authResult.user.uid;
+          }
+
+          // Update last login timestamp for inactive vendor cleanup
+          await updateVendor(vendor.id, { lastLoginAt: new Date().toISOString() });
+        } catch (firebaseError: any) {
+          console.error('Firebase Auth error for vendor:', firebaseError.code, firebaseError.message);
+          // For wrong password, show error
+          if (firebaseError.code === 'auth/wrong-password') {
+            Alert.alert('Error', 'Invalid password');
+            setLoading(false);
+            return;
+          }
+          // For other errors, continue with secret code only (fallback)
+          console.log('Continuing with secret code only');
+        }
+      }
+
+      // Step 5: Read full vendor document (authenticated or fallback)
+      const vendor = await fetchVendorById(vendorId.trim());
+      if (!vendor) {
+        Alert.alert('Error', 'Vendor data not found');
         setLoading(false);
         return;
       }
 
       // Create session token
       const sessionToken = `session_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-      
+
       // Update vendor with new session token
       await updateVendor(vendor.id, { currentSessionToken: sessionToken });
 

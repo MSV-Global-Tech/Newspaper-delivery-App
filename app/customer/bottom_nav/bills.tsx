@@ -527,7 +527,7 @@ const styles = StyleSheet.create({
   },
   activeTab: { borderBottomColor: '#2563EB' },
   tabText: { fontSize: 14, fontWeight: '600', color: '#64748B' },
-  activeTabText: { color: '#2563EB', fontWeight: '700' },
+  activeTabText: { color: '#2563EB' },
   scrollContent: { padding: 16, paddingBottom: 40 },
   emptyContainer: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingTop: 80 },
   emptyTitle: { fontSize: 18, fontWeight: '700', color: '#334155', marginTop: 16, marginBottom: 6 },

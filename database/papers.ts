@@ -5,18 +5,7 @@
  * ⚠️ DO NOT EDIT paper names/prices/images here.
  *    Edit 👉 database/papers_catalog.ts (single source of truth)
  */
-import {
-  collection,
-  doc,
-  onSnapshot,
-  addDoc,
-  deleteDoc,
-  updateDoc,
-  getDocs,
-  serverTimestamp,
-  writeBatch,
-} from 'firebase/firestore';
-import { db } from './firebase';
+import { db, FieldValue } from './firebase';
 import { PAPERS_CATALOG, PAPERS_CATALOG_WITH_IDS } from './papers_catalog';
 
 export interface NewspaperDoc {
@@ -80,14 +69,14 @@ async function withRetry<T>(fn: () => Promise<T>, label = 'operation', maxRetrie
 
 export async function seedPapers() {
   await withRetry(async () => {
-    const snap = await getDocs(collection(db, COL));
+    const snap = await db.collection(COL).get();
 
     // ── 1) Empty collection → batch seed ──
     if (snap.empty) {
-      const batch = writeBatch(db);
+      const batch = db.batch();
       for (const p of INITIAL_PAPERS) {
-        const ref = doc(collection(db, COL));
-        batch.set(ref, { ...p, createdAt: serverTimestamp() });
+        const ref = db.collection(COL).doc();
+        batch.set(ref, { ...p, createdAt: FieldValue.serverTimestamp() });
       }
       await batch.commit();
       console.log(`[DB] Papers seeded (new collection, ${INITIAL_PAPERS.length} items) via batch.`);
@@ -95,8 +84,8 @@ export async function seedPapers() {
     }
 
     // ── 2) Smart migration: re-seed if ANY mismatch ──
-    const existingNames = new Set(snap.docs.map(d => String((d.data() as any).name ?? '')));
-    const hasCategory = snap.docs.every(d => typeof (d.data() as any).category === 'string');
+    const existingNames = new Set(snap.docs.map((d: any) => String((d.data() as any).name ?? '')));
+    const hasCategory = snap.docs.every((d: any) => typeof (d.data() as any).category === 'string');
     const countMatches = snap.docs.length === INITIAL_PAPERS.length;
     const allNamesPresent = INITIAL_PAPERS.every(p => existingNames.has(p.name));
 
@@ -111,24 +100,24 @@ export async function seedPapers() {
 
       const totalOps = snap.docs.length + INITIAL_PAPERS.length;
       if (totalOps <= 500) {
-        const batch = writeBatch(db);
-        snap.docs.forEach(d => batch.delete(d.ref));
+        const batch = db.batch();
+        snap.docs.forEach((d: any) => batch.delete(d.ref));
         for (const p of INITIAL_PAPERS) {
-          const ref = doc(collection(db, COL));
-          batch.set(ref, { ...p, createdAt: serverTimestamp() });
+          const ref = db.collection(COL).doc();
+          batch.set(ref, { ...p, createdAt: FieldValue.serverTimestamp() });
         }
         await batch.commit();
       } else {
-        const delBatch = writeBatch(db);
-        snap.docs.forEach(d => delBatch.delete(d.ref));
+        const delBatch = db.batch();
+        snap.docs.forEach((d: any) => delBatch.delete(d.ref));
         await delBatch.commit();
 
         for (let i = 0; i < INITIAL_PAPERS.length; i += 400) {
           const chunk = INITIAL_PAPERS.slice(i, i + 400);
-          const addBatch = writeBatch(db);
+          const addBatch = db.batch();
           for (const p of chunk) {
-            const ref = doc(collection(db, COL));
-            addBatch.set(ref, { ...p, createdAt: serverTimestamp() });
+            const ref = db.collection(COL).doc();
+            addBatch.set(ref, { ...p, createdAt: FieldValue.serverTimestamp() });
           }
           await addBatch.commit();
           if (i + 400 < INITIAL_PAPERS.length) {
@@ -145,13 +134,12 @@ export async function seedPapers() {
 
 // ── Real-time listener ───────────────────────────────────────────────────────
 export function listenPapers(callback: (docs: NewspaperDoc[]) => void) {
-  return onSnapshot(
-    collection(db, COL),
-    (snap) => {
-      const items = snap.docs.map((d) => ({ id: d.id, ...d.data() } as NewspaperDoc));
+  return db.collection(COL).onSnapshot(
+    (snap: any) => {
+      const items = snap.docs.map((d: any) => ({ id: d.id, ...d.data() } as NewspaperDoc));
       callback(items);
     },
-    (error) => {
+    (error: any) => {
       console.error('[DB] listenPapers error:', error?.code, error?.message);
     }
   );
@@ -159,19 +147,19 @@ export function listenPapers(callback: (docs: NewspaperDoc[]) => void) {
 
 // ── Add a new paper ──────────────────────────────────────────────────────────
 export async function addPaper(paper: Omit<NewspaperDoc, 'id'>) {
-  const ref = await addDoc(collection(db, COL), {
+  const ref = await db.collection(COL).add({
     ...paper,
-    createdAt: serverTimestamp(),
+    createdAt: FieldValue.serverTimestamp(),
   });
   return ref.id;
 }
 
 // ── Update an existing paper ─────────────────────────────────────────────────
 export async function updatePaper(id: string, data: Partial<Omit<NewspaperDoc, 'id'>>) {
-  await updateDoc(doc(db, COL, id), data);
+  await db.collection(COL).doc(id).update(data);
 }
 
 // ── Delete a paper ───────────────────────────────────────────────────────────
 export async function deletePaper(id: string) {
-  await deleteDoc(doc(db, COL, id));
+  await db.collection(COL).doc(id).delete();
 }

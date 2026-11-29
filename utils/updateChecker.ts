@@ -10,6 +10,8 @@
  *   4. Set downloadUrl in version.json to your GitHub Releases page or direct APK link.
  */
 
+import * as Application from 'expo-application';
+
 // ─── CONFIG ────────────────────────────────────────────────────────────────────
 // Replace this URL with your own GitHub raw content URL once you push to GitHub.
 export const GITHUB_VERSION_URL =
@@ -19,9 +21,12 @@ export const GITHUB_VERSION_URL =
 export const PLAY_STORE_URL =
   'https://play.google.com/store/apps/details?id=com.newspaper.deliveryapp';
 
-// The current installed version of the app (keep this in sync with app.json → version)
-export const CURRENT_VERSION = '1.0.2';
-export const CURRENT_VERSION_CODE = 42;
+// The current installed version, read straight from the device at runtime,
+// so nothing is hardcoded and it can never go stale.
+export const CURRENT_VERSION = Application.nativeApplicationVersion ?? null;
+export const CURRENT_VERSION_CODE = Application.nativeBuildVersion
+  ? Number(Application.nativeBuildVersion)
+  : null;
 // ───────────────────────────────────────────────────────────────────────────────
 
 export interface RemoteVersionInfo {
@@ -53,6 +58,10 @@ function isNewerVersion(remote: string, current: string): boolean {
  */
 export async function checkForUpdate(): Promise<RemoteVersionInfo | null> {
   try {
+    // If the installed version can't be read, skip the check rather than
+    // risk showing a false "update available".
+    if (CURRENT_VERSION == null || CURRENT_VERSION_CODE == null) return null;
+
     const response = await fetch(GITHUB_VERSION_URL, {
       // Bypass any cache so we always get the latest version
       headers: { 'Cache-Control': 'no-cache' },
