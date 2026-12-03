@@ -1,4 +1,4 @@
-import { View, Text, StyleSheet, TouchableOpacity, StatusBar, ScrollView } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, StatusBar, ScrollView, Alert } from 'react-native';
 import { useLocalSearchParams, router } from 'expo-router';
 import { ArrowLeft, CheckCircle, AlertCircle } from 'lucide-react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -45,6 +45,14 @@ export default function SubscribeScreen() {
   };
 
   const handleSubscribe = () => {
+    // Vendors may browse but cannot book — booking needs a customer account.
+    if (store.getUser()?.isVendor) {
+      Alert.alert(
+        'Customer account needed',
+        'Vendors cannot book papers. To subscribe, please create a customer account with a different phone number.'
+      );
+      return;
+    }
     // Navigate to contact screen first
     router.push({
       pathname: '/customer/subscribe/[subscription_id]/contact',

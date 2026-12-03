@@ -1,6 +1,6 @@
 import {
   View, Text, ScrollView, TouchableOpacity,
-  TextInput, StatusBar, StyleSheet, Image,
+  TextInput, StatusBar, StyleSheet, Image, Alert,
 } from 'react-native';
 import { ArrowLeft, Search, BookOpen, Newspaper } from 'lucide-react-native';
 import { router, useLocalSearchParams } from 'expo-router';
@@ -118,6 +118,13 @@ export default function NewspapersScreen() {
         : `${languageLabel} • ${shownPapersCount} Papers • ${shownMagazinesCount} Magazines`;
 
   const requireAuth = (callback: () => void) => {
+    if (user?.isVendor) {
+      Alert.alert(
+        'Customer account needed',
+        'Vendors cannot book papers. To subscribe, please create a customer account with a different phone number.'
+      );
+      return;
+    }
     if (!user) {
       router.push('/customer/login');
     } else {

@@ -270,6 +270,20 @@ export default function HomeScreen() {
         </TouchableOpacity>
       </View>
 
+      {/* Vendor browsing notice — a vendor may look at the app, but cannot book */}
+      {user?.isVendor && (
+        <TouchableOpacity
+          activeOpacity={0.8}
+          onPress={() => router.replace('/vendor/dashboard')}
+          style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', backgroundColor: '#FEF3C7', marginHorizontal: 16, marginTop: 10, paddingHorizontal: 14, paddingVertical: 10, borderRadius: 12 }}
+        >
+          <Text style={{ color: '#92400E', fontSize: 12, fontWeight: '600', flex: 1 }}>
+            Browsing as vendor • Booking is disabled
+          </Text>
+          <Text style={{ color: '#92400E', fontSize: 12, fontWeight: '800' }}>Vendor Dashboard ›</Text>
+        </TouchableOpacity>
+      )}
+
       {/* Location row */}
       <TouchableOpacity
         style={styles.locationRow}

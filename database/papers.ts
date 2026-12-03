@@ -7,6 +7,7 @@
  */
 import { db, FieldValue } from './firebase';
 import { PAPERS_CATALOG, PAPERS_CATALOG_WITH_IDS } from './papers_catalog';
+import { setPapersVersion } from './settings';
 
 export interface NewspaperDoc {
   id: string;
@@ -34,6 +35,18 @@ export const INITIAL_PAPERS: Omit<NewspaperDoc, 'id'>[] = PAPERS_CATALOG.map((c)
   rating: c.rating,
   imageSrc: c.image,
 }));
+
+// True when a set of catalog docs already matches the single-source catalog:
+// right count, every expected name present, and every doc carrying a category.
+// The admin live listener already holds these docs, so the store uses this to
+// skip the read-heavy seed when the catalog actually needs no repair.
+export function isCatalogComplete(docs: { name?: unknown; category?: unknown }[]): boolean {
+  const names = new Set(docs.map((d) => String((d as any)?.name ?? '')));
+  const hasCategory = docs.every((d) => typeof (d as any)?.category === 'string');
+  const countMatches = docs.length === INITIAL_PAPERS.length;
+  const allNamesPresent = INITIAL_PAPERS.every((p) => names.has(p.name));
+  return hasCategory && countMatches && allNamesPresent;
+}
 
 const RETRYABLE_CODES = new Set([
   'resource-exhausted', 'unavailable', 'deadline-exceeded', 'internal',
@@ -80,22 +93,18 @@ export async function seedPapers() {
       }
       await batch.commit();
       console.log(`[DB] Papers seeded (new collection, ${INITIAL_PAPERS.length} items) via batch.`);
+      await publishCatalogChange();
       return;
     }
 
     // ── 2) Smart migration: re-seed if ANY mismatch ──
-    const existingNames = new Set(snap.docs.map((d: any) => String((d.data() as any).name ?? '')));
-    const hasCategory = snap.docs.every((d: any) => typeof (d.data() as any).category === 'string');
-    const countMatches = snap.docs.length === INITIAL_PAPERS.length;
-    const allNamesPresent = INITIAL_PAPERS.every(p => existingNames.has(p.name));
-
-    const needsReseed = !hasCategory || !countMatches || !allNamesPresent;
+    const existingDocs = snap.docs.map((d: any) => d.data() as any);
+    const needsReseed = !isCatalogComplete(existingDocs);
 
     if (needsReseed) {
       console.log(
-        `[DB] Papers migration: hasCategory=${hasCategory}, ` +
-        `countOK=${countMatches} (FB=${snap.docs.length}/need=${INITIAL_PAPERS.length}), ` +
-        `allNamesOK=${allNamesPresent} → wiping & re-seeding via batch.`
+        `[DB] Papers migration: re-seeding ` +
+        `(FB=${snap.docs.length}/need=${INITIAL_PAPERS.length}) via batch.`
       );
 
       const totalOps = snap.docs.length + INITIAL_PAPERS.length;
@@ -126,6 +135,7 @@ export async function seedPapers() {
         }
       }
       console.log(`[DB] Papers re-seeded with full catalog (${INITIAL_PAPERS.length} items).`);
+      await publishCatalogChange();
     } else {
       console.log(`[DB] Papers up-to-date (${INITIAL_PAPERS.length} items, no migration needed).`);
     }
@@ -145,21 +155,46 @@ export function listenPapers(callback: (docs: NewspaperDoc[]) => void) {
   );
 }
 
+// ── One-shot reads (avoid re-downloading the catalog on every launch) ─────────
+// Server read — billed. Only call when the catalog version actually changed.
+export async function fetchPapersFromServer(): Promise<NewspaperDoc[]> {
+  const snap = await db.collection(COL).get();
+  return snap.docs.map((d: any) => ({ id: d.id, ...d.data() } as NewspaperDoc));
+}
+
+// Cache read — served from the device, NOT billed by Firestore.
+export async function fetchPapersFromCache(): Promise<NewspaperDoc[]> {
+  const snap = await db.collection(COL).get({ source: 'cache' });
+  return snap.docs.map((d: any) => ({ id: d.id, ...d.data() } as NewspaperDoc));
+}
+
+// Publish a new catalog version so every device knows it must re-download once.
+async function publishCatalogChange() {
+  try {
+    await setPapersVersion(String(Date.now()));
+  } catch (e: any) {
+    console.warn('[DB] Failed to publish papers version:', e?.code || e?.message);
+  }
+}
+
 // ── Add a new paper ──────────────────────────────────────────────────────────
 export async function addPaper(paper: Omit<NewspaperDoc, 'id'>) {
   const ref = await db.collection(COL).add({
     ...paper,
     createdAt: FieldValue.serverTimestamp(),
   });
+  await publishCatalogChange();
   return ref.id;
 }
 
 // ── Update an existing paper ─────────────────────────────────────────────────
 export async function updatePaper(id: string, data: Partial<Omit<NewspaperDoc, 'id'>>) {
   await db.collection(COL).doc(id).update(data);
+  await publishCatalogChange();
 }
 
 // ── Delete a paper ───────────────────────────────────────────────────────────
 export async function deletePaper(id: string) {
   await db.collection(COL).doc(id).delete();
+  await publishCatalogChange();
 }

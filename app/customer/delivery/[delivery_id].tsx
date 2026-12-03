@@ -1,6 +1,6 @@
 import { View, Text, ScrollView, TouchableOpacity, StatusBar, StyleSheet, Linking, Image } from 'react-native';
 import { useLocalSearchParams, router } from 'expo-router';
-import { ArrowLeft, MapPin, Phone, CheckCircle, Package, Clock, Calendar } from 'lucide-react-native';
+import { ArrowLeft, MapPin, Phone, Package, Clock, Calendar } from 'lucide-react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useState, useEffect } from 'react';
 import { store, Delivery } from '../../../utils/store';
@@ -39,11 +39,6 @@ export default function DeliveryDetailScreen() {
     }
   };
 
-  const handleMarkDelivered = () => {
-    // Delivery status marking removed - no longer needed
-    alert('This feature has been removed');
-  };
-
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: '#F8FAFC' }}>
       <StatusBar barStyle="dark-content" backgroundColor="#FFFFFF" />
@@ -70,11 +65,6 @@ export default function DeliveryDetailScreen() {
               {delivery.phone && (
                 <Text style={styles.custPhone}>{delivery.phone}</Text>
               )}
-            </View>
-            <View style={[styles.statusBadge, delivery.status === 'Delivered' && styles.statusBadgeSuccess]}>
-              <Text style={[styles.statusText, delivery.status === 'Delivered' && styles.statusTextSuccess]}>
-                {delivery.status}
-              </Text>
             </View>
           </View>
           
@@ -147,25 +137,6 @@ export default function DeliveryDetailScreen() {
           <Phone size={18} color="#0F172A" />
           <Text style={styles.callBtnText}>Call</Text>
         </TouchableOpacity>
-        
-        <TouchableOpacity 
-          style={[styles.deliverBtn, delivery.status === 'Delivered' && { backgroundColor: '#F1F5F9' }]} 
-          activeOpacity={0.8} 
-          onPress={handleMarkDelivered}
-          disabled={delivery.status === 'Delivered'}
-        >
-          {delivery.status === 'Delivered' ? (
-            <>
-              <CheckCircle size={18} color="#64748B" />
-              <Text style={[styles.deliverBtnText, { color: '#64748B' }]}>Delivered</Text>
-            </>
-          ) : (
-            <>
-              <Package size={18} color="#FFFFFF" />
-              <Text style={styles.deliverBtnText}>Mark Delivered</Text>
-            </>
-          )}
-        </TouchableOpacity>
       </View>
     </SafeAreaView>
   );
@@ -197,12 +168,6 @@ const styles = StyleSheet.create({
   avatarText: { fontSize: 18, fontWeight: '800', color: '#2563EB' },
   custName: { fontSize: 16, fontWeight: '800', color: '#0F172A' },
   custPhone: { fontSize: 13, color: '#64748B', marginTop: 2, fontWeight: '500' },
-  statusBadge: {
-    backgroundColor: '#FEF2F2', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 20,
-  },
-  statusBadgeSuccess: { backgroundColor: '#DCFCE7' },
-  statusText: { fontSize: 11, fontWeight: '700', color: '#EF4444' },
-  statusTextSuccess: { color: '#16A34A' },
   divider: { height: 1, backgroundColor: '#F1F5F9', marginVertical: 14 },
   addressText: { fontSize: 13, color: '#475569', marginLeft: 8, flex: 1, lineHeight: 18 },
   sectionTitle: { fontSize: 15, fontWeight: '800', color: '#0F172A' },
@@ -224,12 +189,7 @@ const styles = StyleSheet.create({
   callBtn: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6,
     backgroundColor: '#F8FAFC', paddingVertical: 14, borderRadius: 12,
-    borderWidth: 1, borderColor: '#E2E8F0', flex: 0.4,
+    borderWidth: 1, borderColor: '#E2E8F0', flex: 1,
   },
   callBtnText: { fontSize: 15, fontWeight: '700', color: '#0F172A' },
-  deliverBtn: {
-    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8,
-    backgroundColor: '#2563EB', paddingVertical: 14, borderRadius: 12, flex: 1,
-  },
-  deliverBtnText: { fontSize: 15, fontWeight: '700', color: '#FFFFFF' },
 });

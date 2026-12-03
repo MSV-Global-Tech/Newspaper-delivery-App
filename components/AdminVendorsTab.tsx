@@ -3,7 +3,8 @@ import { View, Text, StyleSheet, TouchableOpacity, ScrollView, TextInput, Alert,
 import DateTimePicker from '@react-native-community/datetimepicker';
 import { PlusCircle, Clock, CheckCircle, FileText, X, ChevronRight, MapPin, Trash2, Search, Phone } from 'lucide-react-native';
 import { store } from '../utils/store';
-import { saveVendor, updateVendor, deleteVendor, VendorDoc, VendorBill, VendorBillItem } from '../database/vendors';
+import { getErrorMessage } from '../utils/errorMessages';
+import { saveVendor, updateVendor, deleteVendor, fetchVendorById, createPublicVendorLookup, ensureVendorLoginSetup, vendorEmailFor, VendorDoc, VendorBill, VendorBillItem } from '../database/vendors';
 
 function safeDate(str?: string) {
   if (!str) return null;
@@ -34,6 +35,10 @@ const PREDEFINED_PAPERS = [
   'India Today', 'Frontline', 'The Week', 'Outlook', 'Business Today', 'Filmfare',
 ];
 
+// Vendors created before the login fix have no lookup stored, so their login is
+// broken. Repairing them is a write, so it runs at most once per app session.
+let vendorLoginRepairRan = false;
+
 export default function AdminVendorsTab() {
   const [vendors, setVendors] = useState<VendorDoc[]>(store.getAllVendors());
   const [searchQuery, setSearchQuery] = useState('');
@@ -57,6 +62,7 @@ export default function AdminVendorsTab() {
   const [markingBillId, setMarkingBillId] = useState<string | null>(null);
 
   useEffect(() => {
+    store.startVendorsListener();
     const unsub = store.subscribe(() => {
       const latest = store.getAllVendors();
       setVendors(latest);
@@ -67,6 +73,18 @@ export default function AdminVendorsTab() {
     });
     return unsub;
   }, [selectedVendor]);
+
+  // One-time repair: give any vendor missing a login identity their hidden email
+  // and public lookup, so vendors created before this fix can log in too.
+  useEffect(() => {
+    if (vendorLoginRepairRan || vendors.length === 0) return;
+    vendorLoginRepairRan = true;
+    const needsSetup = vendors.filter(v => !v.email);
+    if (needsSetup.length === 0) return;
+    Promise.all(
+      needsSetup.map(v => ensureVendorLoginSetup(v).catch(e => console.warn('[Vendors] login setup repair failed:', e?.code || e?.message)))
+    ).catch(() => {});
+  }, [vendors]);
 
   const handleCreateVendor = async () => {
     if (!newName.trim()) { Alert.alert('Error', 'Please enter a vendor name.'); return; }
@@ -87,13 +105,19 @@ export default function AdminVendorsTab() {
       id: vendorId, name: newName.trim(), address: newLocation.trim(),
       phone: newPhone.trim(),
       secretCode, // Last 4 digits of phone
+      email: vendorEmailFor(vendorId), // Hidden login identity the vendor never sees
       paymentHistory: [], createdAt: new Date().toISOString(),
     };
     try {
       await saveVendor(vendorData);
+      // Create the public lookup the vendor login screen reads (this is what was
+      // missing, and the reason login used to fail with "Invalid vendor ID").
+      await createPublicVendorLookup(vendorData);
+      // Reflect the new vendor in the change-gated list instantly (0 reads).
+      store.addVendorLocal(vendorData);
       setNewName(''); setNewLocation(''); setNewPhone(''); setIsAddingVendor(false);
       Alert.alert('Vendor Created!', `Vendor ID: ${vendorId}\nSecret Code: ${secretCode} (Last 4 digits of phone)\n\nTap the vendor card to set payment amount and deadline.`);
-    } catch (e: any) { Alert.alert('Error', e.message); }
+    } catch (e: any) { Alert.alert('Error', getErrorMessage(e, 'Failed to create vendor. Please try again.')); }
   };
 
 
@@ -109,6 +133,8 @@ export default function AdminVendorsTab() {
         const newDeadline = new Date(selectedVendor.deadline || new Date());
         newDeadline.setMonth(newDeadline.getMonth() + 1);
         await updateVendor(selectedVendor.id, { paymentHistory: updatedHistory, deadline: newDeadline.toISOString() });
+        // Reflect instantly (0 reads) in the change-gated list.
+        store.patchVendorLocal(selectedVendor.id, { paymentHistory: updatedHistory, deadline: newDeadline.toISOString() });
       }}
     ]);
   };
@@ -122,12 +148,24 @@ export default function AdminVendorsTab() {
           p.id === payment.id ? { ...p, status: 'Rejected' as const } : p
         );
         await updateVendor(selectedVendor.id, { paymentHistory: updatedHistory });
+        // Reflect instantly (0 reads) in the change-gated list.
+        store.patchVendorLocal(selectedVendor.id, { paymentHistory: updatedHistory });
       }}
     ]);
   };
 
   const openVendor = (vendor: VendorDoc) => {
     setSelectedVendor(vendor);
+    // The list is change-gated, so refresh just this one vendor (1 read) to pick
+    // up anything the vendor changed on their side (e.g. a new payment) before
+    // the admin approves it. Falls back to the list copy on error.
+    fetchVendorById(vendor.id)
+      .then((fresh) => {
+        if (!fresh) return;
+        setSelectedVendor(fresh);
+        store.patchVendorLocal(vendor.id, fresh);
+      })
+      .catch(() => {});
   };
 
   const openBillModal = () => {
@@ -185,7 +223,9 @@ export default function AdminVendorsTab() {
                 b.id === bill.id ? { ...b, status: newStatus as 'Paid' | 'Unpaid', paidAt: newStatus === 'Paid' ? new Date().toISOString() : undefined } : b
               );
               await updateVendor(selectedVendor.id, { bills: updatedBills });
-            } catch (e: any) { Alert.alert('Error', e.message); }
+              // Reflect instantly (0 reads) in the change-gated list.
+              store.patchVendorLocal(selectedVendor.id, { bills: updatedBills });
+            } catch (e: any) { Alert.alert('Error', getErrorMessage(e, 'Could not update the bill status. Please try again.')); }
             finally { setMarkingBillId(null); }
           }
         },
@@ -228,10 +268,12 @@ export default function AdminVendorsTab() {
     try {
       const updatedBills = [newBill, ...(selectedVendor.bills || [])];
       await updateVendor(selectedVendor.id, { bills: updatedBills });
+      // Reflect instantly (0 reads) in the change-gated list.
+      store.patchVendorLocal(selectedVendor.id, { bills: updatedBills });
       setShowBillModal(false);
       Alert.alert('Success', 'Detailed bill created successfully!');
     } catch (e: any) {
-      Alert.alert('Error', e.message);
+      Alert.alert('Error', getErrorMessage(e, 'Failed to create the bill. Please try again.'));
     }
   };
 
@@ -246,9 +288,11 @@ export default function AdminVendorsTab() {
           try {
             const updatedBills = (selectedVendor.bills || []).filter(b => b.id !== bill.id);
             await updateVendor(selectedVendor.id, { bills: updatedBills });
+            // Reflect instantly (0 reads) in the change-gated list.
+            store.patchVendorLocal(selectedVendor.id, { bills: updatedBills });
             Alert.alert('Deleted', 'Bill has been deleted.');
           } catch (e: any) {
-            Alert.alert('Error', e.message);
+            Alert.alert('Error', getErrorMessage(e, 'Failed to delete the bill. Please try again.'));
           }
         }}
       ]
@@ -265,9 +309,11 @@ export default function AdminVendorsTab() {
         { text: 'Remove', style: 'destructive', onPress: async () => {
           try {
             await deleteVendor(selectedVendor.id);
+            // Reflect instantly (0 reads) in the change-gated list.
+            store.removeVendorLocal(selectedVendor.id);
             setSelectedVendor(null);
           } catch (e: any) {
-            Alert.alert('Error', e.message);
+            Alert.alert('Error', getErrorMessage(e, 'Failed to remove the vendor. Please try again.'));
           }
         }}
       ]

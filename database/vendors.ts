@@ -75,6 +75,25 @@ export async function fetchVendorByCode(secretCode: string): Promise<VendorDoc |
   return null;
 }
 
+// ── Whole-collection reads for the admin Vendors tab (change-gated) ──────────
+export async function fetchAllVendors(): Promise<VendorDoc[]> {
+  const snap = await db.collection(COL).get();
+  return snap.docs.map((d: any) => d.data() as VendorDoc);
+}
+
+// Same list from the device cache — 0 server reads. Paints the admin list
+// instantly before the cheap count probe runs.
+export async function fetchAllVendorsFromCache(): Promise<VendorDoc[]> {
+  const snap = await db.collection(COL).get({ source: 'cache' });
+  return snap.docs.map((d: any) => d.data() as VendorDoc);
+}
+
+// Cheap aggregation count (~1 read per 1,000 docs) used as the change stamp.
+export async function fetchVendorsCount(): Promise<number> {
+  const snap = await db.collection(COL).count().get();
+  return (snap.data() as any)?.count ?? 0;
+}
+
 export function listenVendors(callback: (docs: VendorDoc[]) => void) {
   return db.collection(COL).onSnapshot(
     (snap: any) => {
@@ -120,12 +139,47 @@ export async function deleteVendor(id: string) {
 // Minimal lookup collection with only vendor ID, name, secret code, and email
 const LOOKUP_COL = 'publicVendorLookup';
 
-export async function createPublicVendorLookup(vendor: Omit<VendorDoc, 'bills' | 'paymentHistory' | 'currentSessionToken'>) {
+export async function createPublicVendorLookup(vendor: { id: string; name: string; secretCode: string; email?: string; uid?: string }) {
   await db.collection(LOOKUP_COL).doc(vendor.id).set({
     id: vendor.id,
     name: vendor.name,
     secretCode: vendor.secretCode,
     email: vendor.email,
+    uid: vendor.uid,
+  });
+}
+
+// ── Vendor login identity ─────────────────────────────────────────────────
+// Firebase Auth needs a real email and a password of at least 6 characters, but
+// a vendor only ever types "Vendor ID + 4-digit secret code". So the login
+// identity is derived deterministically from those two values and is never shown
+// to anyone (form and workflow stay exactly the same).
+const VENDOR_EMAIL_DOMAIN = 'vendor.newspaperdelivery.app';
+
+export function vendorEmailFor(vendorId: string): string {
+  return `${vendorId.trim().toLowerCase()}@${VENDOR_EMAIL_DOMAIN}`;
+}
+
+// e.g. "vend001" + "1234" → "vend0011234" (always >= 6 chars, unlike the bare code).
+export function vendorPasswordFor(vendorId: string, secretCode: string): string {
+  return `${vendorId.trim().toLowerCase()}${secretCode.trim()}`;
+}
+
+/**
+ * Makes sure an existing vendor can log in: writes the hidden login email onto
+ * the vendor document (if missing) and (re)creates the public lookup the login
+ * screen reads. Idempotent — safe to call for every vendor.
+ */
+export async function ensureVendorLoginSetup(vendor: Pick<VendorDoc, 'id' | 'name' | 'secretCode' | 'email' | 'uid'>): Promise<void> {
+  const email = vendor.email || vendorEmailFor(vendor.id);
+  if (!vendor.email) {
+    await updateVendor(vendor.id, { email });
+  }
+  await createPublicVendorLookup({
+    id: vendor.id,
+    name: vendor.name,
+    secretCode: vendor.secretCode,
+    email,
     uid: vendor.uid,
   });
 }

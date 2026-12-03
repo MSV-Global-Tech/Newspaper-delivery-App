@@ -1,13 +1,15 @@
 import React, { useState, useEffect } from 'react';
-import { View, Text, StyleSheet, TouchableOpacity, ScrollView, Image, Alert, Platform, Linking, Modal, TextInput, KeyboardAvoidingView } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, ScrollView, Image, Alert, Platform, Modal, TextInput, KeyboardAvoidingView } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { router } from 'expo-router';
 import * as ImagePicker from 'expo-image-picker';
-import { LogOut, UploadCloud, CheckCircle, Clock, FileText, ArrowLeft, ChevronDown, ChevronUp, X, CreditCard } from 'lucide-react-native';
+import * as Clipboard from 'expo-clipboard';
+import { LogOut, UploadCloud, CheckCircle, Clock, FileText, ArrowLeft, ChevronDown, ChevronUp, X, CreditCard, Newspaper, Copy, Phone, QrCode } from 'lucide-react-native';
 import { store, User } from '../../utils/store';
 import { updateVendor, VendorDoc, VendorPayment, VendorBill, VendorBillItem } from '../../database/vendors';
 import { uploadImage } from '../../database/storageHelper';
 import { setSessionUser } from '../../utils/session';
+import { getErrorMessage } from '../../utils/errorMessages';
 import { setAdminOverviewSnapshot } from '../../utils/session';
 
 const DashedLine = () => (
@@ -16,6 +18,11 @@ const DashedLine = () => (
   </Text>
 );
 
+// Merchant UPI details that vendors pay their bills to.
+const MERCHANT_UPI_ID = '9972505709@ibl';
+const MERCHANT_UPI_NAME = 'Akhil KS';
+const MERCHANT_PHONE = '9972505709';
+
 export default function VendorDashboard() {
   const user = store.getUser();
   const [vendor, setVendor] = useState<VendorDoc | null>(user?.vendorData || null);
@@ -23,6 +30,8 @@ export default function VendorDashboard() {
   const [selectedBill, setSelectedBill] = useState<VendorBill | null>(null);
   const [isPaymentAmountModalOpen, setIsPaymentAmountModalOpen] = useState(false);
   const [paymentAmount, setPaymentAmount] = useState('');
+  // Amount whose QR/UPI payment sheet is open (null = closed).
+  const [paySheetAmount, setPaySheetAmount] = useState<number | null>(null);
 
   useEffect(() => {
     const unsubscribe = store.subscribe(() => {
@@ -109,14 +118,25 @@ export default function VendorDashboard() {
         Alert.alert('Success', 'Payment screenshot uploaded! Waiting for admin approval.');
       }
     } catch (e: any) {
-      Alert.alert('Error', 'Failed to upload screenshot: ' + e.message);
+      Alert.alert('Error', getErrorMessage(e, 'Failed to upload screenshot. Please try again.'));
     } finally {
       setUploading(false);
     }
   };
 
   const totalDue = (vendor.bills || []).filter(b => b.status === 'Unpaid').reduce((sum, b) => sum + b.totalAmount, 0);
-  const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=upi://pay?pa=9972505709@ibl%26pn=Newspaper%20Delivery%26am=${totalDue}%26cu=INR`;
+
+  // QR image (same renderer used elsewhere in the app) encoding the UPI payment
+  // request for the given amount, so the vendor can scan it with any UPI app.
+  const qrFor = (amount: number) =>
+    `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(
+      `upi://pay?pa=${MERCHANT_UPI_ID}&pn=${encodeURIComponent(MERCHANT_UPI_NAME)}&am=${amount}&cu=INR&tn=${encodeURIComponent('Bill Payment')}`
+    )}`;
+
+  const copyText = async (label: string, value: string) => {
+    await Clipboard.setStringAsync(value);
+    Alert.alert('Copied', `${label} copied.`);
+  };
 
   return (
     <SafeAreaView style={s.root}>
@@ -138,28 +158,31 @@ export default function VendorDashboard() {
 
       <ScrollView contentContainerStyle={s.content}>
 
+        {/* Browse Papers — opens the customer app in read-only mode
+            (vendors can look at papers but cannot book them) */}
+        <TouchableOpacity
+          style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, backgroundColor: '#EFF6FF', borderWidth: 1, borderColor: '#BFDBFE', borderRadius: 12, paddingVertical: 12, marginBottom: 16 }}
+          onPress={() => router.push('/customer/bottom_nav/home')}
+        >
+          <Newspaper size={18} color="#2563EB" />
+          <Text style={{ color: '#2563EB', fontWeight: '700', fontSize: 14 }}>Browse Papers</Text>
+        </TouchableOpacity>
+
         {/* UPI Payment Section */}
         {totalDue > 0 && (
           <View style={s.upiCard}>
             <View style={{ alignItems: 'center' }}>
               <Text style={s.upiTitle}>Pay Total Dues</Text>
-              <Text style={s.upiText}>UPI ID: 9972505709@ibl</Text>
               <Text style={s.upiAmount}>₹{totalDue}</Text>
             </View>
 
-            <View style={{ alignItems: 'center', marginTop: 15 }}>
-              <Text style={{ fontSize: 13, color: '#475569', marginBottom: 10, fontWeight: '600' }}>Scan to Pay</Text>
-              <Image source={{ uri: qrUrl }} style={{ width: 160, height: 160, borderRadius: 8, marginBottom: 10 }} />
-
-              <View style={{ width: '100%', height: 1, backgroundColor: '#E2E8F0', marginVertical: 15 }} />
-
-              <TouchableOpacity
-                style={[s.payNowBtn, { width: '100%' }]}
-                onPress={() => Linking.openURL(`upi://pay?pa=9972505709@ibl&pn=Newspaper%20Delivery&am=${totalDue}&cu=INR`)}
-              >
-                <Text style={s.payNowTxt}>Pay via UPI App</Text>
-              </TouchableOpacity>
-            </View>
+            <TouchableOpacity
+              style={[s.payNowBtn, { width: '100%', marginTop: 16, flexDirection: 'row', justifyContent: 'center', gap: 8 }]}
+              onPress={() => setPaySheetAmount(totalDue)}
+            >
+              <QrCode size={18} color="#FFF" />
+              <Text style={s.payNowTxt}>Pay ₹{totalDue}</Text>
+            </TouchableOpacity>
           </View>
         )}
 
@@ -320,7 +343,11 @@ export default function VendorDashboard() {
                   {selectedBill.status !== 'Paid' && (
                     <TouchableOpacity
                       style={s.modalPayBtn}
-                      onPress={() => Linking.openURL(`upi://pay?pa=9972505709@ibl&pn=Newspaper%20Delivery&am=${selectedBill.totalAmount}&cu=INR`)}
+                      onPress={() => {
+                        const amount = selectedBill.totalAmount;
+                        setSelectedBill(null);
+                        setPaySheetAmount(amount);
+                      }}
                     >
                       <Text style={s.modalPayTxt}>Pay ₹{selectedBill.totalAmount}</Text>
                     </TouchableOpacity>
@@ -328,6 +355,84 @@ export default function VendorDashboard() {
                 </View>
               </View>
             )}
+          </View>
+        </View>
+      </Modal>
+
+      {/* UPI / QR Payment Sheet */}
+      <Modal
+        visible={paySheetAmount !== null}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setPaySheetAmount(null)}
+      >
+        <View style={s.modalOverlay}>
+          <View style={s.paySheet}>
+            <View style={s.paySheetHeader}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <QrCode size={20} color="#2563EB" />
+                <Text style={s.paySheetTitle}>Pay ₹{paySheetAmount}</Text>
+              </View>
+              <TouchableOpacity style={s.paySheetClose} onPress={() => setPaySheetAmount(null)}>
+                <X size={18} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 4 }}>
+              <View style={s.payQrBox}>
+                {paySheetAmount !== null && (
+                  <Image source={{ uri: qrFor(paySheetAmount) }} style={s.payQrImage} resizeMode="contain" />
+                )}
+              </View>
+              <Text style={s.payQrHint}>
+                Scan this QR with any UPI app (GPay / PhonePe / Paytm) to pay ₹{paySheetAmount}.
+              </Text>
+
+              <View style={s.payDetailRow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={s.payDetailLabel}>UPI ID</Text>
+                  <Text style={s.payDetailValue} selectable>{MERCHANT_UPI_ID}</Text>
+                </View>
+                <TouchableOpacity style={s.payCopyBtn} onPress={() => copyText('UPI ID', MERCHANT_UPI_ID)}>
+                  <Copy size={14} color="#2563EB" />
+                  <Text style={s.payCopyText}>Copy</Text>
+                </TouchableOpacity>
+              </View>
+
+              <View style={s.payDetailRow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={s.payDetailLabel}>Phone Number</Text>
+                  <Text style={s.payDetailValue} selectable>{MERCHANT_PHONE}</Text>
+                </View>
+                <TouchableOpacity style={s.payCopyBtn} onPress={() => copyText('Phone number', MERCHANT_PHONE)}>
+                  <Phone size={14} color="#2563EB" />
+                  <Text style={s.payCopyText}>Copy</Text>
+                </TouchableOpacity>
+              </View>
+
+              <Text style={s.payNote}>
+                Pay to the UPI ID above, then tap “Upload Screenshot” so the admin can verify your payment.
+              </Text>
+
+              <View style={{ flexDirection: 'row', gap: 10, marginTop: 6 }}>
+                <TouchableOpacity
+                  style={[s.sheetBtn, { backgroundColor: '#EFF6FF', borderWidth: 1, borderColor: '#BFDBFE' }]}
+                  onPress={() => setPaySheetAmount(null)}
+                >
+                  <Text style={[s.sheetBtnTxt, { color: '#2563EB' }]}>Close</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[s.sheetBtn, { flex: 2 }]}
+                  onPress={() => {
+                    setPaySheetAmount(null);
+                    handleUploadScreenshot();
+                  }}
+                >
+                  <UploadCloud size={15} color="#FFF" />
+                  <Text style={s.sheetBtnTxt}>Upload Screenshot</Text>
+                </TouchableOpacity>
+              </View>
+            </ScrollView>
           </View>
         </View>
       </Modal>
@@ -424,6 +529,21 @@ const s = StyleSheet.create({
   upiAmount: { fontSize: 24, fontWeight: '900', color: '#059669' },
   payNowBtn: { backgroundColor: '#10B981', paddingVertical: 14, borderRadius: 12, alignItems: 'center' },
   payNowTxt: { color: '#FFF', fontSize: 15, fontWeight: '800' },
+  paySheet: { width: '100%', backgroundColor: '#FFF', borderRadius: 20, padding: 18, maxHeight: '85%' },
+  paySheetHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingBottom: 12, marginBottom: 14, borderBottomWidth: 1, borderBottomColor: '#E2E8F0' },
+  paySheetTitle: { fontSize: 17, fontWeight: '800', color: '#0F172A' },
+  paySheetClose: { width: 32, height: 32, borderRadius: 16, backgroundColor: '#F1F5F9', justifyContent: 'center', alignItems: 'center' },
+  payQrBox: { alignSelf: 'center', width: 220, height: 220, borderRadius: 16, backgroundColor: '#F8FAFF', borderWidth: 1, borderColor: '#BFDBFE', justifyContent: 'center', alignItems: 'center', padding: 8 },
+  payQrImage: { width: 200, height: 200 },
+  payQrHint: { fontSize: 12, color: '#64748B', textAlign: 'center', marginTop: 10, marginBottom: 16, lineHeight: 17 },
+  payDetailRow: { flexDirection: 'row', alignItems: 'center', gap: 10, backgroundColor: '#F8FAFF', borderRadius: 12, borderWidth: 1, borderColor: '#DBEAFE', paddingHorizontal: 14, paddingVertical: 10, marginBottom: 10 },
+  payDetailLabel: { fontSize: 11, fontWeight: '700', color: '#64748B' },
+  payDetailValue: { fontSize: 15, fontWeight: '800', color: '#1D4ED8', marginTop: 2, letterSpacing: 0.3 },
+  payCopyBtn: { flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: '#EFF6FF', borderWidth: 1, borderColor: '#BFDBFE', paddingHorizontal: 10, paddingVertical: 7, borderRadius: 8 },
+  payCopyText: { fontSize: 12, fontWeight: '800', color: '#2563EB' },
+  payNote: { fontSize: 12, color: '#64748B', lineHeight: 17, marginTop: 4, marginBottom: 12 },
+  sheetBtn: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, backgroundColor: '#2563EB', paddingVertical: 12, borderRadius: 10 },
+  sheetBtnTxt: { color: '#FFF', fontWeight: '700', fontSize: 14 },
 
   cardTitle: { fontSize: 14, fontWeight: '700', color: '#374151', marginBottom: 12 },
   billHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },

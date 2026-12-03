@@ -7,9 +7,13 @@
  * - Document size: 1MB max
  *
  * Current Setup:
- * - USE_STORAGE = true (uses Firebase Storage for screenshots - 5GB free tier)
+ * - USE_STORAGE = false (screenshots embedded in Firestore as base64 text)
  * - Max image size: 800KB (safe under 1MB document limit)
  * - Compression: 0.8 quality for screenshots
+ *
+ * Note: Cloud Storage requires the Blaze plan + billing account.
+ * Staying on the free Spark plan means images live inside Firestore docs.
+ * The 30-day screenshot cleanup keeps each document well under the 1MB limit.
  */
 
 import { storageRef as storage } from './firebase';
@@ -18,12 +22,11 @@ import { compressImageForUpload } from '../utils/imageCompression';
 const NEWSPAPER_LOGOS_FOLDER = 'newspaper_logos';
 
 /**
- * Storage enabled for free tier optimization.
- * Using Firebase Storage (5GB free tier) for screenshots.
- * URLs stored in Firestore documents instead of base64 strings.
- * This increases capacity from ~200 users to ~1,000+ users.
+ * Storage disabled — stay on Firebase Spark (free) plan without a billing account.
+ * Screenshots are stored as base64 data URLs inside Firestore documents.
+ * The screenshot cleanup clears these strings to keep records under the 1MB limit.
  */
-export const USE_STORAGE = true;
+export const USE_STORAGE = false;
 
 function uriToBlob(uri: string): Promise<Blob> {
   return new Promise((resolve, reject) => {
@@ -100,9 +103,12 @@ export async function uploadNewspaperLogo(
     const uriToUse = compressed.wasCompressed ? compressed.uri : localUri;
 
     const dataUrl = await uriToBase64(uriToUse);
+    // Base64 is ~1.33x larger than the raw bytes it encodes.
+    // Cap the decoded size at 500KB so the stored base64 text is ~665KB,
+    // leaving ~350KB headroom for the rest of the Firestore document
+    // (bills, payment history, name, phone, etc.) under the 1MB limit.
     const sizeKB = Math.round(dataUrl.length / 1.33 / 1024);
-    // Reduced from 900KB to 800KB for safety margin
-    if (sizeKB > 800) {
+    if (sizeKB > 500) {
       throw new Error(
         `Image is too large (~${sizeKB} KB after encoding).  ` +
         'Firestore documents are limited to 1 MB.  Please choose a smaller ' +
@@ -139,13 +145,18 @@ export async function uploadImage(localUri: string, fullStoragePath: string): Pr
 
   if (!USE_STORAGE) {
     // Compress image first if it's large (e.g., payment screenshots)
-    const compressed = await compressImageForUpload(localUri, 800, 800, 60);
+    // 600x600 @ quality 50 keeps screenshots readable while roughly halving
+    // their stored size, so more screenshots fit under the 1MB doc limit.
+    const compressed = await compressImageForUpload(localUri, 600, 600, 50);
     const uriToUse = compressed.wasCompressed ? compressed.uri : localUri;
 
     const dataUrl = await uriToBase64(uriToUse);
+    // Base64 is ~1.33x larger than the raw bytes it encodes.
+    // Cap the decoded size at 500KB so the stored base64 text is ~665KB,
+    // leaving ~350KB headroom for the rest of the Firestore document
+    // (bills, payment history, name, phone, etc.) under the 1MB limit.
     const sizeKB = Math.round(dataUrl.length / 1.33 / 1024);
-    // Reduced from 900KB to 800KB for safety margin
-    if (sizeKB > 800) {
+    if (sizeKB > 500) {
       throw new Error(
         `Image is too large (~${sizeKB} KB after encoding).  ` +
         'Firestore documents are limited to 1 MB.  Please choose a smaller ' +

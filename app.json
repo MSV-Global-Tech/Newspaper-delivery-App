@@ -2,7 +2,7 @@
   "expo": {
     "name": "Newspaper Delivery",
     "slug": "newspaper-delivery-app",
-    "version": "1.0.3",
+    "version": "1.0.5",
     "orientation": "portrait",
     "icon": "./assets/logo.png",
     "userInterfaceStyle": "light",
@@ -17,7 +17,7 @@
     },
     "android": {
       "package": "com.newspaper.deliveryapp",
-      "versionCode": 50,
+      "versionCode": 51,
       "googleServicesFile": "./google-services.json",
       "icon": "./assets/logo.png",
       "adaptiveIcon": {
@@ -92,4 +92,4 @@
     },
     "owner": "msv-global"
   }
-}
+}   

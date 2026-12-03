@@ -79,13 +79,6 @@ export default function CalendarScreen() {
   const getDayStatus = (dayNum: number) => {
     const dateKey = `${currentYear}-${currentMonth + 1}-${dayNum}`;
     if (marks[dateKey]) return marks[dateKey];
-
-    const isToday =
-      currentYear === today.getFullYear() &&
-      currentMonth === today.getMonth() &&
-      dayNum === today.getDate();
-
-    if (isToday) return primarySub?.status || 'Scheduled';
     return 'Scheduled';
   };
 

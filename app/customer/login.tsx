@@ -22,6 +22,7 @@ import { store } from '../../utils/store';
 import { fetchUser, updateUser, saveUser, fetchPublicLoginLookup, findPublicLoginLookupByEmail, createPublicLoginLookup } from '../../database';
 import { getAuthInstance } from '../../database/firebase';
 import { TERMS_SECTIONS, PRIVACY_SECTIONS } from '../../utils/legal';
+import { getErrorMessage } from '../../utils/errorMessages';
 
 const BLUE = '#2563EB';
 const BLUE_DARK = '#1D4ED8';
@@ -224,11 +225,11 @@ export default function LoginScreen() {
         setForgotPasswordModalVisible(false);
         setResetEmail('');
       } catch (firebaseError: any) {
-        console.error('Firebase Auth password reset error:', firebaseError.code, firebaseError.message);
-        showToast('Failed to send password reset email', false);
+        console.error('Password reset error:', firebaseError?.code, firebaseError?.message);
+        showToast(getErrorMessage(firebaseError, 'Failed to send password reset email. Please try again.'), false);
       }
     } catch (error) {
-      showToast('Failed to reset password', false);
+      showToast(getErrorMessage(error, 'Failed to reset password. Please try again.'), false);
     } finally {
       setResetLoading(false);
     }
@@ -348,9 +349,6 @@ export default function LoginScreen() {
               userByPhone.uid = authResult.user.uid;
             }
 
-            // Update last login timestamp for inactive user cleanup
-            await updateUser(authPhone, { lastLoginAt: new Date().toISOString() });
-
             // Step 5: Set user in store
             store.setUser({
               name: userByPhone.name,
@@ -395,9 +393,6 @@ export default function LoginScreen() {
                   userByPhone.uid = authResult2.user.uid;
                 }
 
-                // Update last login timestamp for inactive user cleanup
-                await updateUser(authPhone, { lastLoginAt: new Date().toISOString() });
-
                 store.setUser({
                   name: userByPhone.name,
                   phone: userByPhone.phone ?? '',
@@ -425,12 +420,12 @@ export default function LoginScreen() {
                 console.error('Firebase Auth failed, continuing without it');
               }
             } else if (firebaseError.code === 'auth/wrong-password') {
-              showToast('Wrong password', false);
+              showToast(getErrorMessage(firebaseError, 'Incorrect phone number or password. Please try again.'), false);
               setLoading(false);
               return;
             } else {
-              console.error('Firebase Auth error, continuing without it:', firebaseError.code);
-              showToast('Authentication failed', false);
+              console.error('Auth error, continuing without it:', firebaseError.code);
+              showToast(getErrorMessage(firebaseError, 'Incorrect phone number or password. Please try again.'), false);
               setLoading(false);
               return;
             }
@@ -470,13 +465,8 @@ export default function LoginScreen() {
           console.log('Firebase Auth user created successfully');
           authUid = authResult?.user?.uid;
         } catch (firebaseError: any) {
-          console.error('Firebase Auth signup error:', firebaseError);
-          console.error('Error code:', firebaseError.code);
-          console.error('Error message:', firebaseError.message);
-          console.error('Full error:', JSON.stringify(firebaseError));
-          // ALWAYS show the full error for debugging
-          const errorMsg = `Auth Error: ${firebaseError.code || 'Unknown'} - ${firebaseError.message || 'Unknown error'}`;
-          showToast(errorMsg, false);
+          console.error('Signup error:', firebaseError?.code, firebaseError?.message);
+          showToast(getErrorMessage(firebaseError, 'Could not create your account. Please try again.'), false);
           setLoading(false);
           return;
         }
@@ -492,7 +482,6 @@ export default function LoginScreen() {
           customerKind: (existingCustomer ? 'legacy' : 'new') as 'new' | 'legacy',
           approvalStatus: (existingCustomer ? 'pending' : 'approved') as 'pending' | 'approved',
           createdAt: new Date().toISOString(),
-          lastLoginAt: new Date().toISOString(), // Set initial login timestamp
           location: locationCoords, // Store GPS coordinates for verification
           detectedLocation: detectedLocation, // Address captured by auto-detect, kept separate from the typed address
           uid: authUid, // Firebase Auth UID for security
@@ -510,8 +499,8 @@ export default function LoginScreen() {
         setIsLogin(true);
       }
     } catch (error: any) {
-      console.error('Auth error:', error);
-      showToast(`Error: ${error.message || 'Unknown error'}`, false);
+      console.error('Auth error:', error?.code, error?.message);
+      showToast(getErrorMessage(error, 'Could not complete signup. Please try again.'), false);
     } finally {
       setLoading(false);
     }

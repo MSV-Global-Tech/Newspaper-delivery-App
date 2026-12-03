@@ -49,15 +49,16 @@ import {
   RefreshCw,
 } from 'lucide-react-native';
 import { store } from '../../../utils/store';
-import { updateCustomerBill, deleteUser } from '../../../database/users';
+import { mutateBills, deleteUser } from '../../../database/users';
 import { getCurrentAuthUser, reauthenticateCurrentUser, deleteCurrentAuthAccount } from '../../../database/firebase';
+import { getErrorMessage } from '../../../utils/errorMessages';
 
 export default function ProfileScreen() {
   const [user, setUser] = useState(store.getUser());
   const [deliveries, setDeliveries] = useState(store.getDeliveries());
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [isTermsModalOpen, setIsTermsModalOpen] = useState(false);
-  const [appVersion, setAppVersion] = useState('1.0.3');
+  const [appVersion, setAppVersion] = useState('1.0.5');
   const [appSettings, setAppSettings] = useState(store.getAppSettings());
   // Delete-account confirmation (password re-auth)
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
@@ -99,8 +100,10 @@ export default function ProfileScreen() {
   };
 
   const handleProcessPaymentUpload = async () => {
-    if (!paymentAmount || isNaN(Number(paymentAmount)) || Number(paymentAmount) <= 0) {
-      Alert.alert('Invalid Amount', 'Please enter a valid payment amount.');
+    // The amount comes from the bill itself — the customer cannot change it.
+    const amount = Number(billForPayment?.totalAmount ?? 0);
+    if (!billForPayment || !amount || amount <= 0) {
+      Alert.alert('Invalid Bill', 'This bill has no valid amount. Please contact support.');
       return;
     }
 
@@ -129,24 +132,24 @@ export default function ProfileScreen() {
 
       const publicUrl = await uploadImage(uri, `payment_screenshots/${user.phone}_${Date.now()}.jpg`);
 
-      await updateCustomerBill(user.phone, [
-        ...((user as any)?.bills?.map((b: any) =>
-          b.id === billForPayment.id ? { ...b, paymentProof: publicUrl, paidAmount: Number(paymentAmount) } : b
-        ) || []),
-      ]);
+      await mutateBills(user.phone, (list) =>
+        list.map((b: any) =>
+          b.id === billForPayment.id ? { ...b, paymentProof: publicUrl, paidAmount: amount } : b
+        )
+      );
 
       setIsPaymentAmountModalOpen(false);
       setPaymentAmount('');
       setBillForPayment(null);
       Alert.alert('Success', 'Payment screenshot uploaded successfully. Admin will review it.');
     } catch (error: any) {
-      Alert.alert('Upload Failed', error.message);
+      Alert.alert('Upload Failed', getErrorMessage(error, 'Upload failed. Please try again.'));
     } finally {
       setIsUploading(false);
     }
   };
 
-  const qrUrl = 'https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=upi://pay?pa=9972505709@ibl%26pn=Newspaper%20Delivery%26cu=INR';
+  const qrUrl = 'https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=upi://pay?pa=9972505709@ibl%26pn=Akhil%20KS%26cu=INR';
 
   const handleDownloadQR = async () => {
     try {
@@ -162,7 +165,7 @@ export default function ProfileScreen() {
 
       Alert.alert('Success', 'QR Code saved to gallery!');
     } catch (e: any) {
-      Alert.alert('Error', 'Failed to save QR Code: ' + e.message);
+      Alert.alert('Error', getErrorMessage(e, 'Failed to save QR Code. Please try again.'));
     }
   };
 
@@ -272,7 +275,7 @@ export default function ProfileScreen() {
       setIsDeleteModalOpen(false);
       setDeletePassword('');
     } catch (error: any) {
-      Alert.alert('Error', error.message || 'Failed to delete account. Please try again.');
+      Alert.alert('Error', getErrorMessage(error, 'Failed to delete account. Please try again.'));
     } finally {
       setDeleteLoading(false);
     }
@@ -295,7 +298,7 @@ export default function ProfileScreen() {
               setIsDeleteModalOpen(true);
             } else {
               finalizeDeleteAccount().catch((error: any) =>
-                Alert.alert('Error', error?.message || 'Failed to delete account. Please try again.')
+                Alert.alert('Error', getErrorMessage(error, 'Failed to delete account. Please try again.'))
               );
             }
           },
@@ -490,7 +493,7 @@ export default function ProfileScreen() {
                       <View style={{ marginTop: 4, gap: 8 }}>
                         <TouchableOpacity
                           style={{ backgroundColor: '#2563EB', paddingVertical: 10, borderRadius: 8, alignItems: 'center', flexDirection: 'row', justifyContent: 'center' }}
-                          onPress={() => Linking.openURL(`upi://pay?pa=9972505709@ibl&pn=Newspaper%20Delivery&am=${bill.totalAmount}&cu=INR`)}
+                          onPress={() => Linking.openURL(`upi://pay?pa=9972505709@ibl&pn=Akhil%20KS&am=${bill.totalAmount}&cu=INR`)}
                         >
                           <CreditCard size={14} color="#FFF" style={{ marginRight: 6 }} />
                           <Text style={{ color: '#FFF', fontSize: 13, fontWeight: '700' }}>Pay via UPI ₹{bill.totalAmount}</Text>
@@ -685,7 +688,7 @@ export default function ProfileScreen() {
         </TouchableOpacity>
 
         <View style={{ alignItems: 'center', marginTop: 20 }}>
-          <Text style={styles.versionFooter}>Newspaper Delivery • v1.0.3</Text>
+          <Text style={styles.versionFooter}>Newspaper Delivery • v1.0.5</Text>
           <Text style={{ fontSize: 11, color: '#64748B', fontWeight: '800', marginTop: 4 }}>
             Developed by MSV Global Tech
           </Text>
@@ -898,9 +901,8 @@ export default function ProfileScreen() {
                   placeholder="0.00"
                   placeholderTextColor="#94A3B8"
                   value={paymentAmount}
-                  onChangeText={setPaymentAmount}
+                  editable={false}
                   keyboardType="decimal-pad"
-                  autoFocus
                 />
               </View>
               {billForPayment && (

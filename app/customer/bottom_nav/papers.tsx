@@ -55,7 +55,6 @@ export default function SubscriptionsScreen() {
         name: d.paperName,
         language,
         category,
-        status: d.status || 'Active',
         nextDelivery: 'Tomorrow',
         plan: d.plan || 'Monthly',
         price: d.priceMonth || 180,
@@ -126,7 +125,7 @@ export default function SubscriptionsScreen() {
                 style={{ backgroundColor: '#ffffff', borderRadius: 20, borderWidth: 1, borderColor: '#F3F4F6', marginBottom: 16, overflow: 'hidden' }}
               >
                 {/* Paper header */}
-                <View style={{ padding: 16, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                <View style={{ padding: 16, flexDirection: 'row', alignItems: 'center' }}>
                   <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1 }}>
                     <View style={{ width: 52, height: 52, backgroundColor: sub.logo_bg, borderRadius: 12, justifyContent: 'center', alignItems: 'center' }}>
                       <Text style={{ fontWeight: '700', color: sub.logo_color, fontSize: 14 }}>{sub.logo_text}</Text>
@@ -136,9 +135,6 @@ export default function SubscriptionsScreen() {
                       <Text style={{ color: '#6B7280', fontSize: 12, marginTop: 1 }}>{getLanguageDisplay(sub.language)} | {sub.category}</Text>
                       <Text style={{ color: '#6B7280', fontSize: 12 }}>Plan: {sub.plan}</Text>
                     </View>
-                  </View>
-                  <View style={{ backgroundColor: '#DCFCE7', paddingHorizontal: 10, paddingVertical: 4, borderRadius: 20 }}>
-                    <Text style={{ color: '#16A34A', fontSize: 11, fontWeight: '700' }}>{sub.status}</Text>
                   </View>
                 </View>
 

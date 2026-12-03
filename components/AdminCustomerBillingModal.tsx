@@ -4,9 +4,11 @@ import {
   StyleSheet, Alert, Platform, Image
 } from 'react-native';
 import { X, PlusCircle, CheckCircle, Clock, Search, Trash2, ChevronRight, Eye, Calendar } from 'lucide-react-native';
-import { updateCustomerBill, updateUser } from '../database/users';
+import { mutateBills } from '../database/users';
+import { addPayment, deletePayment } from '../database/payments';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import { store } from '../utils/store';
+import { getErrorMessage } from '../utils/errorMessages';
 
 interface AdminCustomerBillingModalProps {
   visible: boolean;
@@ -33,6 +35,10 @@ export default function AdminCustomerBillingModal({ visible, customer, onClose }
   const [editingBill, setEditingBill] = useState<any>(null);
   const [editBillItems, setEditBillItems] = useState<{ id: string; name: string; amount: string }[]>([]);
   const [editBillDate, setEditBillDate] = useState(new Date());
+  // Local mirror of this customer's bills so a create / edit / delete shows up
+  // instantly (0 extra reads/writes). Seeded from the list snapshot when the
+  // modal opens, then carried forward by each action below.
+  const [bills, setBills] = useState<any[]>([]);
 
   // Get all papers and magazines from the store
   useEffect(() => {
@@ -48,6 +54,7 @@ export default function AdminCustomerBillingModal({ visible, customer, onClose }
     if (visible) {
       setView('bills');
       resetForm();
+      setBills(customer?.bills || []);
     }
   }, [visible, customer?.phone]);
 
@@ -58,7 +65,7 @@ export default function AdminCustomerBillingModal({ visible, customer, onClose }
     setBillItems([{ id: Date.now().toString(), name: '', amount: '' }]);
   };
 
-  const allBills: any[] = customer.bills || [];
+  const allBills: any[] = bills;
   const unpaidBills = allBills.filter((b: any) => b.status !== 'Paid');
   const paidBills = allBills.filter((b: any) => b.status === 'Paid');
 
@@ -119,16 +126,57 @@ export default function AdminCustomerBillingModal({ visible, customer, onClose }
 
     try {
       setSaving(true);
-      await updateCustomerBill(customer.phone, [newBill, ...allBills]);
-      // Set hasNewBill flag to notify customer
-      await updateUser(customer.phone, { hasNewBill: true });
+      // Save the bill AND the "new bill" flag in ONE transaction, so the customer
+      // is only ever notified about a bill that really exists (and vice versa).
+      const next = await mutateBills(customer.phone, (list) => [newBill, ...list], { hasNewBill: true });
+      // Reflect instantly in this modal AND in the admin's customer list (0 reads).
+      setBills(next);
+      store.patchUserLocal(customer.phone, { bills: next, hasNewBill: true });
       Alert.alert('Success', 'Bill created! Customer will see notification in their app.');
       resetForm();
       setView('bills');
     } catch (e: any) {
-      Alert.alert('Error', e.message || 'Failed to create bill.');
+      Alert.alert('Error', getErrorMessage(e, 'Failed to create bill. Please try again.'));
     } finally {
       setSaving(false);
+    }
+  };
+
+  // Keep the mirrored `payments` row in sync with a bill: created/updated when
+  // the bill is Paid, removed when it is not. Uses the bill id as the document
+  // id, so re-running overwrites instead of duplicating.
+  const syncBillPayment = async (bill: any) => {
+    const d = new Date(bill.date || Date.now());
+    const monthKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    if (bill.status === 'Paid') {
+      await addPayment(
+        {
+          customerName: customer.name || '',
+          customerPhone: customer.phone,
+          amount: Number(bill.totalAmount) || 0,
+          method: 'Bill',
+          txnId: bill.id,
+          status: 'Paid',
+          forMonth: monthKey,
+          category: 'Newspaper',
+        },
+        { docId: bill.id, uid: customer.uid || undefined }
+      );
+      // Reflect the row in the admin's loaded month without re-reading it.
+      store.applyBillPaymentRow(bill.id, monthKey, {
+        customerName: customer.name || '',
+        customerPhone: customer.phone,
+        amount: Number(bill.totalAmount) || 0,
+        method: 'Bill',
+        txnId: bill.id,
+        status: 'Paid',
+        forMonth: monthKey,
+        category: 'Newspaper',
+        createdAt: { seconds: Math.floor(Date.now() / 1000) } as any,
+      });
+    } else {
+      await deletePayment(bill.id);
+      store.applyBillPaymentRow(bill.id, monthKey, null);
     }
   };
 
@@ -144,13 +192,20 @@ export default function AdminCustomerBillingModal({ visible, customer, onClose }
           onPress: async () => {
             setMarkingId(bill.id);
             try {
-              const updated = allBills.map((b: any) =>
-                b.id === bill.id
-                  ? { ...b, status: newStatus, paidAt: newStatus === 'Paid' ? new Date().toISOString() : undefined }
-                  : b
+              const next = await mutateBills(customer.phone, (list) =>
+                list.map((b: any) =>
+                  b.id === bill.id
+                    ? { ...b, status: newStatus, paidAt: newStatus === 'Paid' ? new Date().toISOString() : undefined }
+                    : b
+                )
               );
-              await updateCustomerBill(customer.phone, updated);
-            } catch (e: any) { Alert.alert('Error', e.message); }
+              // Reflect the status change instantly (0 reads) in this modal + list.
+              setBills(next);
+              store.patchUserLocal(customer.phone, { bills: next });
+              // Mirror the money into the payments collection so the admin Payments
+              // tab and monthly totals include bill payments, not just subscriptions.
+              await syncBillPayment({ ...bill, status: newStatus });
+            } catch (e: any) { Alert.alert('Error', getErrorMessage(e, 'Could not update the bill status. Please try again.')); }
             finally { setMarkingId(null); }
           }
         }
@@ -165,12 +220,13 @@ export default function AdminCustomerBillingModal({ visible, customer, onClose }
   };
 
   const handleEditBill = (bill: any) => {
+    const parsedDate = bill.date ? new Date(bill.date) : new Date();
     setEditingBill(bill);
-    setEditBillDate(new Date(bill.date));
-    setEditBillItems(bill.items.map((item: any) => ({
+    setEditBillDate(isNaN(parsedDate.getTime()) ? new Date() : parsedDate);
+    setEditBillItems((bill.items || []).map((item: any) => ({
       id: item.id,
       name: item.name,
-      amount: item.amount.toString()
+      amount: String(item.amount ?? '')
     })));
     setView('edit');
   };
@@ -199,13 +255,20 @@ export default function AdminCustomerBillingModal({ visible, customer, onClose }
     
     try {
       setSaving(true);
-      const updated = allBills.map((b: any) => b.id === editingBill.id ? updatedBill : b);
-      await updateCustomerBill(customer.phone, updated);
+      const next = await mutateBills(customer.phone, (list) =>
+        list.map((b: any) => (b.id === editingBill.id ? updatedBill : b))
+      );
+      // Reflect the edit instantly (0 reads) in this modal + list.
+      setBills(next);
+      store.patchUserLocal(customer.phone, { bills: next });
+      // If the bill was already paid, refresh its money row too — otherwise an
+      // edited amount (e.g. ₹300 → ₹500) would keep the old value in the totals.
+      await syncBillPayment(updatedBill);
       Alert.alert('Success', 'Bill updated successfully!');
       setEditingBill(null);
       setView('bills');
     } catch (e: any) {
-      Alert.alert('Error', e.message || 'Failed to update bill.');
+      Alert.alert('Error', getErrorMessage(e, 'Failed to update bill. Please try again.'));
     } finally {
       setSaving(false);
     }
@@ -222,8 +285,22 @@ export default function AdminCustomerBillingModal({ visible, customer, onClose }
           style: 'destructive',
           onPress: async () => {
             try {
-              const updated = allBills.filter((b: any) => b.id !== bill.id);
-              await updateCustomerBill(customer.phone, updated);
+              const next = await mutateBills(customer.phone, (list) => list.filter((b: any) => b.id !== bill.id));
+              // Reflect the removal instantly (0 reads) in this modal + list.
+              setBills(next);
+              store.patchUserLocal(customer.phone, { bills: next });
+              // A paid bill also has a mirror row in `payments` (added when it was
+              // marked Paid). Remove it too, otherwise that row survives and keeps
+              // counting in the admin's monthly totals even though the bill is gone.
+              if (bill.status === 'Paid') {
+                await deletePayment(bill.id);
+                const bd = new Date(bill.date || Date.now());
+                store.applyBillPaymentRow(
+                  bill.id,
+                  `${bd.getFullYear()}-${String(bd.getMonth() + 1).padStart(2, '0')}`,
+                  null
+                );
+              }
               Alert.alert('Deleted', 'Bill has been deleted.');
               setEditingBill(null);
               setView('bills');
@@ -276,13 +353,14 @@ export default function AdminCustomerBillingModal({ visible, customer, onClose }
                     <TouchableOpacity
                       key={bill.id}
                       style={[s.billRow, index > 0 && { marginTop: 10 }]}
+                      onPress={() => handleEditBill(bill)}
                       onLongPress={() => handleDeleteBill(bill)}
                       activeOpacity={0.7}
                     >
                       <View style={[s.dot, { backgroundColor: '#EF4444' }]} />
                       <View style={{ flex: 1 }}>
                         <Text style={s.billAmount}>₹{bill.totalAmount} <Text style={s.billMonthTxt}>({bill.month})</Text></Text>
-                        <Text style={s.billMeta}>{(bill.items || []).length} item{(bill.items || []).length !== 1 ? 's' : ''} • Long press to delete</Text>
+                        <Text style={s.billMeta}>{(bill.items || []).length} item{(bill.items || []).length !== 1 ? 's' : ''} • Tap to edit • Long press to delete</Text>
                         {bill.paymentProof && (
                           <TouchableOpacity 
                             style={s.proofBadge} 
@@ -316,6 +394,7 @@ export default function AdminCustomerBillingModal({ visible, customer, onClose }
                     <TouchableOpacity
                       key={bill.id}
                       style={[s.billRow, { backgroundColor: '#F0FDF4', borderColor: '#BBF7D0' }, index > 0 && { marginTop: 10 }]}
+                      onPress={() => handleEditBill(bill)}
                       onLongPress={() => handleDeleteBill(bill)}
                       activeOpacity={0.7}
                     >
@@ -323,7 +402,7 @@ export default function AdminCustomerBillingModal({ visible, customer, onClose }
                       <View style={{ flex: 1 }}>
                         <Text style={[s.billAmount, { color: '#166534' }]}>₹{bill.totalAmount} <Text style={s.billMonthTxt}>({bill.month})</Text></Text>
                         <Text style={[s.billMeta, { color: '#15803D' }]}>
-                          Paid: {bill.paidAt ? new Date(bill.paidAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : ''} • Long press to delete
+                          Paid: {bill.paidAt ? new Date(bill.paidAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : ''} • Tap to edit • Long press to delete
                         </Text>
                       </View>
                       <View style={s.paidBadge}>
@@ -614,7 +693,7 @@ const s = StyleSheet.create({
   pickerItem: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 16, paddingVertical: 14, borderBottomWidth: 1, borderBottomColor: '#F8FAFC' },
   pickerItemTxt: { fontSize: 15, color: '#0F172A', fontWeight: '500' },
   screenshotOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.8)', justifyContent: 'center', alignItems: 'center', padding: 20 },
-  screenshotSheet: { backgroundColor: '#FFF', borderRadius: 16, width: '100%', maxHeight: '80%' },
+  screenshotSheet: { backgroundColor: '#FFF', borderRadius: 16, width: '100%', height: '80%' },
   screenshotHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', padding: 16, borderBottomWidth: 1, borderBottomColor: '#F1F5F9' },
   screenshotTitle: { fontSize: 16, fontWeight: '700', color: '#0F172A' },
   screenshotImage: { width: '100%', height: 300, borderRadius: 8, marginBottom: 12 },

@@ -147,8 +147,9 @@ service cloud.firestore {
       // READ: Allow if authenticated and is owner or admin
       allow read: if isOwnerOrAdmin();
 
-      // CREATE: Allow if authenticated and UID matches customer UID
-      allow create: if isAuthenticated() && request.resource.data.uid == request.auth.uid;
+      // CREATE: the customer creates their own payment (uid == own id), OR an
+      // admin records a payment on a customer's behalf (tagged with the customer's uid).
+      allow create: if isAuthenticated() && (request.resource.data.uid == request.auth.uid || isAdmin());
 
       // UPDATE: Allow if authenticated and is owner or admin
       allow update: if isOwnerOrAdmin();
@@ -201,8 +202,9 @@ service cloud.firestore {
     // ────────────────────────────────────────────────────────────────────────
 
     match /settings/{settingId} {
-      // READ: Allow if authenticated and is admin
-      allow read: if isAdmin();
+      // READ: admin-only — EXCEPT settings/public, which holds only non-sensitive
+      // shared values every phone needs (e.g. the papers catalog version).
+      allow read: if settingId == 'public' || isAdmin();
 
       // WRITE: Allow if authenticated and is admin
       allow write: if isAdmin();

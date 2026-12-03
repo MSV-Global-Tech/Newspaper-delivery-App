@@ -1,6 +1,6 @@
-import { View, Text, StyleSheet, TouchableOpacity, StatusBar, ScrollView, Alert, Modal, Linking, Share, Platform } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, StatusBar, ScrollView, Alert, Modal, Linking, Platform } from 'react-native';
 import { useLocalSearchParams, router } from 'expo-router';
-import { ArrowLeft, CheckCircle, X, Phone, MapPin, Download, Share2 } from 'lucide-react-native';
+import { ArrowLeft, CheckCircle, X, Phone, MapPin, Download } from 'lucide-react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useState, useEffect, useRef } from 'react';
 import { WebView } from 'react-native-webview';
@@ -9,10 +9,10 @@ import * as MediaLibrary from 'expo-media-library/legacy';
 import PaperLogo from '../../../../components/PaperLogo';
 import { store } from '../../../../utils/store';
 import { IMAGES } from '../../../../assets/images';
-import { addDelivery } from '../../../../database/deliveries';
-import { addPayment } from '../../../../database/payments';
-import { updateUser } from '../../../../database/users';
 import { listenAppSettings } from '../../../../database/settings';
+import { savePendingPayment, completePendingPayment } from '../../../../utils/pendingPayment';
+import { createOrder, WORKER_URL, RAZORPAY_KEY_ID } from '../../../../utils/razorpayVerify';
+import { getErrorMessage } from '../../../../utils/errorMessages';
 
 const SUBSCRIPTION_FEE = 50; // Fixed 50 Rs
 
@@ -25,7 +25,19 @@ export default function PaymentScreen() {
   const [paymentDate, setPaymentDate] = useState('');
   const [savingBill, setSavingBill] = useState(false);
   const billRef = useRef<View>(null);
+  const processingPaymentRef = useRef(false);
+  // True from the moment the Razorpay window opens until it answers (success,
+  // failed or cancelled). While true the back button / X must not close the
+  // screen: the money may already have been taken but not yet reported back,
+  // so closing here would lose the payment silently.
+  const checkoutInProgressRef = useRef(false);
   const [razorpayKey, setRazorpayKey] = useState('');
+  const [orderId, setOrderId] = useState('');
+  const [creatingOrder, setCreatingOrder] = useState(false);
+
+  // Effective checkout key: Firestore settings value when available, otherwise
+  // the public key baked into the app (customers cannot read settings/app).
+  const checkoutKey = razorpayKey || RAZORPAY_KEY_ID;
 
   useEffect(() => {
     const unsubscribe = store.subscribe(() => {
@@ -76,13 +88,50 @@ export default function PaymentScreen() {
     email: 'owner@newspaperdelivery.com'
   };
 
-  const handlePayNow = () => {
+  const handlePayNow = async () => {
+    // Never open checkout without a key. `checkoutKey` already falls back to the
+    // public key baked into the app, so it is only empty if both are missing.
+    if (!checkoutKey) {
+      Alert.alert('Please Wait', 'Payment gateway is still loading. Please try again in a moment.');
+      return;
+    }
+    if (creatingOrder) return;
+
+    // When the verification worker is configured, create a Razorpay order first
+    // so the payment carries an order id + signature that can be verified later.
+    if (WORKER_URL) {
+      try {
+        setCreatingOrder(true);
+        const id = await createOrder(SUBSCRIPTION_FEE * 100);
+        setOrderId(id);
+      } catch (e: any) {
+        Alert.alert('Please Try Again', getErrorMessage(e, 'Could not start the payment. Please try again.'));
+        return;
+      } finally {
+        setCreatingOrder(false);
+      }
+    }
+
+    checkoutInProgressRef.current = true;
     setShowPayment(true);
   };
 
-  const handlePaymentSuccess = async (paymentId: string) => {
+  const handlePaymentSuccess = async (paymentId: string, razorpayOrderId: string, signature: string) => {
+    // Razorpay has answered, so the screen may be closed again.
+    checkoutInProgressRef.current = false;
+    // Ignore duplicate/replayed success messages within this session
+    if (processingPaymentRef.current) {
+      return;
+    }
+    // Reject responses that are not a well-formed Razorpay payment id (pay_XXXXXXXXXXXXXX)
+    if (!paymentId || !/^pay_[A-Za-z0-9]{10,}$/.test(paymentId)) {
+      console.error('[Payment] Rejected malformed payment id:', paymentId);
+      Alert.alert('Payment Error', 'Invalid payment response received. Please contact support.');
+      return;
+    }
+    processingPaymentRef.current = true;
+
     setShowPayment(false);
-    setPaymentSuccess(true);
     setPaymentId(paymentId);
     setPaymentDate(new Date().toLocaleDateString('en-IN', { 
       day: '2-digit', 
@@ -90,78 +139,83 @@ export default function PaymentScreen() {
       year: 'numeric' 
     }));
 
-    // Save subscription to database
+    const user = store.getUser();
+    const userPhone = user?.phone || '';
+
+    // 2) Persist the payment id to local storage BEFORE any Firestore write, so the
+    //    customer is never charged without a subscription even if the app closes here.
+    await savePendingPayment({
+      paymentId,
+      userPhone,
+      userName: user?.name || '',
+      userAddress: user?.address || '',
+      paperName: paper.name,
+      paperImageSrc: paper.imageSrc || '',
+      amount: SUBSCRIPTION_FEE,
+      forMonth: new Date().toLocaleString('en-US', { month: 'long', year: 'numeric' }),
+      paidAt: new Date().toISOString(),
+      createdAt: Date.now(),
+      orderId: razorpayOrderId || undefined,
+      signature: signature || undefined,
+    });
+
     try {
-      const user = store.getUser();
-      if (!user?.phone) {
-        console.error('User phone not found');
+      if (!userPhone) {
+        throw new Error('User phone not found');
+      }
+      // completePendingPayment() verifies the payment signature (when the
+      // verification worker is configured) before activating the subscription.
+      const completed = await completePendingPayment();
+      if (!completed) {
+        // Could not be verified yet (or the server was unreachable). The record
+        // stays on the device and is retried the next time the app starts.
+        setPaymentSuccess(true);
+        Alert.alert(
+          'Verification Pending',
+          'We received your payment but could not confirm it yet. It will be activated automatically shortly. If money was deducted and this continues, please contact support.'
+        );
         return;
       }
-
-      const userPhone = user.phone;
-
-      // Add delivery subscription
-      const deliveryId = await addDelivery({
-        name: user.name || '',
-        phone: userPhone,
-        address: user.address || '',
-        paperName: paper.name,
-        imageSrc: paper.imageSrc || '',
-        status: 'Pending',
-        time: 'Daily',
-        plan: 'Daily',
-        startDate: new Date().toISOString(),
-        paymentMethod: 'Razorpay',
-        category: 'Newspaper',
-      });
-
-      // Save payment record
-      await addPayment({
-        customerName: user.name || '',
-        customerPhone: userPhone,
-        amount: SUBSCRIPTION_FEE,
-        method: 'Razorpay',
-        txnId: paymentId,
-        status: 'Paid',
-        forMonth: new Date().toLocaleString('en-US', { month: 'long', year: 'numeric' }),
-        category: 'Newspaper',
-        paperName: paper.name, // Store the specific paper name
-      });
-
-      // Save bill to user's bills array
-      const currentBills = (user as any).bills || [];
-      const newBill = {
-        id: paymentId,
-        month: new Date().toLocaleString('en-US', { month: 'long', year: 'numeric' }),
-        totalAmount: SUBSCRIPTION_FEE,
-        status: 'Paid',
-        paidAt: new Date().toISOString(),
-        items: [{
-          id: deliveryId,
-          name: `${paper.name} Subscription`,
-          amount: SUBSCRIPTION_FEE,
-        }],
-        paperName: paper.name,
-        paymentMethod: 'Razorpay',
-        txnId: paymentId,
-      };
-
-      await updateUser(userPhone, {
-        bills: [...currentBills, newBill],
-      } as any);
-
-      console.log('Subscription saved successfully:', deliveryId);
+      setPaymentSuccess(true);
+      Alert.alert('Payment Successful', `Your subscription has been activated! Payment ID: ${paymentId}`);
     } catch (error) {
       console.error('Error saving subscription:', error);
-      Alert.alert('Error', 'Payment successful but failed to save subscription. Please contact support.');
+      setPaymentSuccess(true);
+      Alert.alert(
+        'Payment Successful',
+        'Your payment was received. Your subscription is being activated and will be ready the next time you open the app.'
+      );
+    } finally {
+      processingPaymentRef.current = false;
     }
-
-    Alert.alert('Payment Successful', `Your subscription has been activated! Payment ID: ${paymentId}`);
   };
 
   const handlePaymentFailed = (error: string) => {
+    checkoutInProgressRef.current = false;
     setShowPayment(false);
     Alert.alert('Payment Failed', error);
+  };
+
+  // Closing the window is blocked while a successful payment is still being saved.
+  // If the user leaves in that moment the charge could be recorded without the
+  // subscription, which is exactly the situation we want to avoid.
+  const closePaymentModal = () => {
+    if (processingPaymentRef.current) {
+      Alert.alert('Please Wait', 'Your payment is being processed. Please do not close this screen.');
+      return;
+    }
+    // While the Razorpay window is open, a payment may already have been taken
+    // but not yet reported back to the app. Closing here would silently lose it,
+    // so keep the screen locked until Razorpay answers (success, failed or
+    // cancelled — the "cancelled" path below releases the lock first).
+    if (checkoutInProgressRef.current) {
+      Alert.alert(
+        'Payment In Progress',
+        'Please wait for the payment to finish. You can also close the Razorpay window itself to cancel.'
+      );
+      return;
+    }
+    setShowPayment(false);
   };
 
   const handleCallOwner = () => {
@@ -172,8 +226,8 @@ export default function PaymentScreen() {
     try {
       setSavingBill(true);
       
-      // Request permission
-      const { status } = await MediaLibrary.requestPermissionsAsync();
+      // Write-only permission – saving to the gallery needs no read access
+      const { status } = await MediaLibrary.requestPermissionsAsync(true);
       if (status !== 'granted') {
         Alert.alert('Permission Required', 'Please grant photo library permission to save the bill.');
         setSavingBill(false);
@@ -189,8 +243,8 @@ export default function PaymentScreen() {
         quality: 1,
       });
 
-      // Save to gallery
-      const asset = await MediaLibrary.createAssetAsync(uri);
+      // Save to gallery (write-only — no media read permission required)
+      await MediaLibrary.saveToLibraryAsync(uri);
       
       Alert.alert(
         'Bill Saved!',
@@ -210,32 +264,6 @@ export default function PaymentScreen() {
     }
   };
 
-  const handleShareBill = async () => {
-    try {
-      setSavingBill(true);
-      
-      // Small delay to ensure view is rendered
-      await new Promise(resolve => setTimeout(resolve, 100));
-
-      // Capture the bill as image
-      const uri = await captureRef(billRef, {
-        format: 'png',
-        quality: 1,
-      });
-
-      // Share the image
-      await Share.share({
-        url: uri,
-        title: 'Newspaper Delivery Bill',
-      });
-    } catch (error) {
-      console.error('Error sharing bill:', error);
-      Alert.alert('Error', 'Failed to share bill. Please try again.');
-    } finally {
-      setSavingBill(false);
-    }
-  };
-
   // Razorpay HTML for payment (with dynamic key from Firebase Settings)
   const razorpayHtml = `
     <!DOCTYPE html>
@@ -247,7 +275,8 @@ export default function PaymentScreen() {
     <body>
       <script>
         var options = {
-          key: '${razorpayKey || 'rzp_live_SuVsRVG2xaLYv4'}',
+          key: '${checkoutKey}',
+          ${orderId ? `order_id: '${orderId}',` : ''}
           amount: ${SUBSCRIPTION_FEE * 100},
           currency: 'INR',
           name: 'Newspaper Delivery',
@@ -256,8 +285,13 @@ export default function PaymentScreen() {
           handler: function (response) {
             window.ReactNativeWebView.postMessage(JSON.stringify({
               status: 'success',
-              paymentId: response.razorpay_payment_id
+              paymentId: response.razorpay_payment_id,
+              orderId: response.razorpay_order_id || '',
+              signature: response.razorpay_signature || ''
             }));
+          },
+          ondismiss: function () {
+            window.ReactNativeWebView.postMessage(JSON.stringify({ status: 'cancelled' }));
           },
           prefill: {
             name: '${store.getUser()?.name || 'Customer'}',
@@ -273,6 +307,12 @@ export default function PaymentScreen() {
           }
         };
         var rzp = new Razorpay(options);
+        rzp.on('payment.failed', function (response) {
+          window.ReactNativeWebView.postMessage(JSON.stringify({
+            status: 'failed',
+            error: (response && response.error && response.error.description) || 'Payment failed'
+          }));
+        });
         rzp.open();
       </script>
     </body>
@@ -345,15 +385,6 @@ export default function PaymentScreen() {
             >
               <Download size={18} color="#FFFFFF" />
               <Text style={s.actionButtonText}>{savingBill ? 'Saving...' : 'Save Bill'}</Text>
-            </TouchableOpacity>
-            
-            <TouchableOpacity 
-              style={[s.actionButton, s.shareButton]}
-              onPress={handleShareBill}
-              disabled={savingBill}
-            >
-              <Share2 size={18} color="#FFFFFF" />
-              <Text style={s.actionButtonText}>{savingBill ? 'Sharing...' : 'Share Bill'}</Text>
             </TouchableOpacity>
           </View>
 
@@ -460,11 +491,11 @@ export default function PaymentScreen() {
       </ScrollView>
 
       {/* Payment Modal */}
-      <Modal visible={showPayment} animationType="slide" onRequestClose={() => setShowPayment(false)}>
+      <Modal visible={showPayment} animationType="slide" onRequestClose={closePaymentModal}>
         <View style={s.paymentModal}>
           <TouchableOpacity 
             style={s.closePayment} 
-            onPress={() => setShowPayment(false)}
+            onPress={closePaymentModal}
           >
             <X size={24} color="#FFFFFF" />
           </TouchableOpacity>
@@ -475,10 +506,19 @@ export default function PaymentScreen() {
             onMessage={(event: any) => {
               try {
                 const data = JSON.parse(event.nativeEvent.data);
-                if (data.status === 'success') {
-                  handlePaymentSuccess(data.paymentId);
-                } else if (data.status === 'failed') {
+                if (data && data.status === 'success' && typeof data.paymentId === 'string') {
+                  handlePaymentSuccess(
+                    data.paymentId,
+                    typeof data.orderId === 'string' ? data.orderId : '',
+                    typeof data.signature === 'string' ? data.signature : ''
+                  );
+                } else if (data && data.status === 'failed') {
                   handlePaymentFailed(data.error || 'Payment failed');
+                } else if (data && data.status === 'cancelled') {
+                  // Checkout was dismissed without a result. Never treat this as
+                  // "no payment" while a success is still being saved.
+                  checkoutInProgressRef.current = false;
+                  closePaymentModal();
                 }
               } catch (e) {
                 console.error(e);

@@ -3,10 +3,11 @@ import { View, Text, StyleSheet, TouchableOpacity, TextInput, KeyboardAvoidingVi
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { router } from 'expo-router';
 import { ArrowLeft, Lock, User, Store } from 'lucide-react-native';
-import { fetchVendorById, updateVendor, fetchPublicVendorLookup } from '../../database/vendors';
+import { fetchVendorById, updateVendor, fetchPublicVendorLookup, vendorPasswordFor, VendorDoc } from '../../database/vendors';
 import { store } from '../../utils/store';
 import { setSessionUser } from '../../utils/session';
 import { getAuthInstance } from '../../database/firebase';
+import { getErrorMessage } from '../../utils/errorMessages';
 
 export default function VendorLoginScreen() {
   const [vendorId, setVendorId] = useState('');
@@ -37,49 +38,59 @@ export default function VendorLoginScreen() {
         return;
       }
 
-      // Step 3: Firebase Auth if vendor has email (stronger security)
-      if (lookupData.email) {
+      // Full vendor document, read once and reused below.
+      let vendor: VendorDoc | null = null;
+
+      // Step 3: Authenticate with Firebase using the hidden email + derived
+      // password. The vendor only types "Vendor ID + secret code"; the password
+      // is derived from those so it is always >= 6 characters (Firebase's
+      // minimum, which a bare 4-digit code does not meet).
+      if (!lookupData.email) {
+        Alert.alert('Error', 'Vendor login is not set up yet. Please ask the admin to re-create this vendor.');
+        setLoading(false);
+        return;
+      }
+
+      const vendorEmail = lookupData.email;
+      const vendorPassword = vendorPasswordFor(vendorId.trim(), lookupData.secretCode);
+
+      try {
+        await getAuthInstance()?.signInWithEmailAndPassword(vendorEmail, vendorPassword);
+      } catch (signInError: any) {
+        const code = signInError?.code;
+        if (code === 'auth/wrong-password') {
+          Alert.alert('Error', 'Invalid secret code');
+          setLoading(false);
+          return;
+        }
+        // First login on this device (or the account does not exist yet) —
+        // create the vendor's Auth account with the derived credentials.
         try {
-          console.log('Attempting Firebase Auth for vendor:', lookupData.email);
-          const authResult = await getAuthInstance()?.signInWithEmailAndPassword(lookupData.email, password.trim());
-          console.log('Firebase Auth successful for vendor');
-
-          // Step 4: Now read full vendor document (authenticated, UID-based security)
-          const vendor = await fetchVendorById(vendorId.trim());
-
-          if (!vendor) {
-            Alert.alert('Error', 'Vendor data not found');
+          await getAuthInstance()?.createUserWithEmailAndPassword(vendorEmail, vendorPassword);
+        } catch (createError: any) {
+          if (createError?.code === 'auth/email-already-in-use') {
+            Alert.alert('Error', 'Invalid secret code');
             setLoading(false);
             return;
           }
-
-          // Store UID in vendor document for security (if not already set)
-          if (authResult?.user?.uid && !vendor.uid) {
-            await updateVendor(vendor.id, { uid: authResult.user.uid });
-            vendor.uid = authResult.user.uid;
-          }
-
-          // Update last login timestamp for inactive vendor cleanup
-          await updateVendor(vendor.id, { lastLoginAt: new Date().toISOString() });
-        } catch (firebaseError: any) {
-          console.error('Firebase Auth error for vendor:', firebaseError.code, firebaseError.message);
-          // For wrong password, show error
-          if (firebaseError.code === 'auth/wrong-password') {
-            Alert.alert('Error', 'Invalid password');
-            setLoading(false);
-            return;
-          }
-          // For other errors, continue with secret code only (fallback)
-          console.log('Continuing with secret code only');
+          throw createError;
         }
       }
 
-      // Step 5: Read full vendor document (authenticated or fallback)
-      const vendor = await fetchVendorById(vendorId.trim());
+      // Step 4: Now authenticated — read the full vendor document (the rules
+      // allow this because the vendor's email/uid matches the document).
+      vendor = await fetchVendorById(vendorId.trim());
       if (!vendor) {
         Alert.alert('Error', 'Vendor data not found');
         setLoading(false);
         return;
+      }
+
+      // Store UID in vendor document for security (if not already set).
+      const authUid = getAuthInstance()?.currentUser?.uid;
+      if (authUid && !vendor.uid) {
+        await updateVendor(vendor.id, { uid: authUid });
+        vendor.uid = authUid;
       }
 
       // Create session token
@@ -111,7 +122,7 @@ export default function VendorLoginScreen() {
 
       router.replace('/vendor/dashboard');
     } catch (error: any) {
-      Alert.alert('Error', 'Login failed: ' + error.message);
+      Alert.alert('Error', getErrorMessage(error, 'Login failed. Please check your details and try again.'));
     } finally {
       setLoading(false);
     }

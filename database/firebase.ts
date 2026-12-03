@@ -10,6 +10,13 @@ const authInstance = auth();
 const dbInstance = firestore();
 const storageInstance = storage();
 
+// Some documents legitimately omit optional fields (e.g. a brand-new vendor has
+// no auth `uid` yet). By default Firestore throws "Unsupported field value:
+// undefined" on any write that contains an undefined field. Ignoring undefined
+// properties simply leaves those fields out of the document — it does NOT
+// change the security rules, the login/workflow, or the number of reads/writes.
+dbInstance.settings({ ignoreUndefinedProperties: true });
+
 console.log('[Firebase] Firebase modules initialized');
 
 // Native Firebase SDK - shares authentication state with @react-native-firebase/auth

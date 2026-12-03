@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -7,18 +7,18 @@ import {
   TouchableOpacity,
   Modal,
   Alert,
-  Linking,
   Platform,
   TextInput,
   KeyboardAvoidingView,
+  Image,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as ImagePicker from 'expo-image-picker';
+import * as Clipboard from 'expo-clipboard';
 import { uploadImage } from '../../../database/storageHelper';
-import { updateCustomerBill, listenUser, updateUser } from '../../../database/users';
-import { listenPayments } from '../../../database/payments';
-import { listenAppSettings } from '../../../database/settings';
+import { mutateBills, updateUser } from '../../../database/users';
 import { store } from '../../../utils/store';
+import { getErrorMessage } from '../../../utils/errorMessages';
 import {
   FileText,
   CreditCard,
@@ -28,7 +28,16 @@ import {
   ChevronDown,
   Receipt,
   X,
+  Copy,
+  Phone,
+  QrCode,
 } from 'lucide-react-native';
+
+// Merchant UPI fallback used when settings/app is unreadable. Customers cannot
+// read settings/app (it is admin-only), so these match the values baked into the
+// app for the customer-facing bill payment screen.
+const DEFAULT_UPI_ID = '9972505709@ibl';
+const DEFAULT_UPI_NAME = 'Akhil KS';
 
 // Helper function to format date from various formats
 const formatBillDate = (dateInput: any): string => {
@@ -37,8 +46,13 @@ const formatBillDate = (dateInput: any): string => {
   try {
     let date: Date;
     
+    // If it's a Firestore Timestamp (has toDate), use it. Subscription rows only
+    // carry `paidAt: <timestamp>`, so without this the receipt showed "N/A".
+    if (typeof dateInput === 'object' && typeof dateInput.toDate === 'function') {
+      date = dateInput.toDate();
+    }
     // If it's a timestamp number
-    if (typeof dateInput === 'number') {
+    else if (typeof dateInput === 'number') {
       date = new Date(dateInput);
     }
     // If it's already a Date object
@@ -79,6 +93,20 @@ const formatBillDate = (dateInput: any): string => {
   }
 };
 
+// Milliseconds since epoch for any date shape, so sorting is correct even for
+// Firestore Timestamps (which new Date(...) cannot read directly).
+const toTimeMs = (dateInput: any): number => {
+  if (!dateInput) return 0;
+  if (typeof dateInput === 'object' && typeof dateInput.toDate === 'function') {
+    return dateInput.toDate().getTime();
+  }
+  if (typeof dateInput === 'object' && typeof dateInput.seconds === 'number') {
+    return dateInput.seconds * 1000;
+  }
+  const t = new Date(dateInput).getTime();
+  return isNaN(t) ? 0 : t;
+};
+
 export default function BillsScreen() {
   const [user, setUser] = useState(store.getUser() as any);
   const [bills, setBills] = useState<any[]>([]);
@@ -90,64 +118,57 @@ export default function BillsScreen() {
   const [paymentAmount, setPaymentAmount] = useState('');
   const [billForPayment, setBillForPayment] = useState<any>(null);
   const [appSettings, setAppSettings] = useState<any>(null);
+  // Bill whose QR/UPI payment sheet is open.
+  const [payInfoBill, setPayInfoBill] = useState<any>(null);
+  // Ensures the "clear new bill" write happens at most once per visit instead of
+  // on every store update.
+  const clearedBillFlag = useRef(false);
 
   useEffect(() => {
-    // Listen to store for user info updates
-    const unsubStore = store.subscribe(() => {
+    // The store already runs the Firestore listeners for this user's document,
+    // their payments and the app settings (see utils/store.ts). Starting our own
+    // copies here meant every visit to this screen paid for those reads a second
+    // time, so we only read the store's cached values and react to its updates.
+    const sync = () => {
       const u = store.getUser() as any;
       setUser(u);
       if (u?.bills) setBills(u.bills);
-      
-      // Clear the hasNewBill flag when bills screen is opened
-      if (u?.hasNewBill && u?.phone) {
-        updateUser(u.phone, { hasNewBill: false });
+      setPayments(store.getPayments() as any[]);
+      setAppSettings(store.getAppSettings() as any);
+
+      // Clear the hasNewBill flag when bills screen is opened (once per visit)
+      if (u?.hasNewBill && u?.phone && !clearedBillFlag.current) {
+        clearedBillFlag.current = true;
+        updateUser(u.phone, { hasNewBill: false }).catch((error) => {
+          // Allow a retry on the next store update if the write failed
+          clearedBillFlag.current = false;
+          console.error('[Bills] Failed to clear hasNewBill:', error);
+        });
       }
-    });
-
-    // Also directly listen to Firestore for this user's doc
-    // This guarantees bills appear even if store listener hasn't merged yet
-    const currentUser = store.getUser();
-    let unsubFirestore: (() => void) | null = null;
-    let unsubPayments: (() => void) | null = null;
-    let unsubSettings: (() => void) | null = null;
-    if (currentUser?.phone) {
-      unsubFirestore = listenUser(currentUser.phone, (doc) => {
-        if (doc && (doc as any).bills) {
-          setBills((doc as any).bills);
-        }
-      });
-
-      // Listen to payments for subscription payments
-      unsubPayments = listenPayments((paymentDocs) => {
-        setPayments(paymentDocs);
-      }, { customerPhone: currentUser.phone });
-
-      // Listen to app settings for UPI ID
-      unsubSettings = listenAppSettings((settings) => {
-        setAppSettings(settings);
-      });
-    }
-
-    return () => {
-      unsubStore();
-      if (unsubFirestore) unsubFirestore();
-      if (unsubPayments) unsubPayments();
-      if (unsubSettings) unsubSettings();
     };
+
+    sync();
+    const unsubStore = store.subscribe(sync);
+
+    return unsubStore;
   }, []);
 
   const unpaidBills = user ? bills.filter((b: any) => b.status !== 'Paid') : [];
+  // A subscription payment is stored twice with the same id: as a bill in
+  // user.bills AND as a payment in `payments`. Show it once — prefer the bill
+  // and skip any payment whose id already appears there.
+  const billIds = new Set(bills.map((b: any) => b.id));
   const paidBills = user ? [
     ...bills
       .filter((b: any) => b.status === 'Paid')
-      .sort((a: any, b: any) => new Date(b.paidAt || b.date || 0).getTime() - new Date(a.paidAt || a.date || 0).getTime())
+      .sort((a: any, b: any) => toTimeMs(b.paidAt || b.date) - toTimeMs(a.paidAt || a.date))
       .map((b: any) => ({
         ...b,
         source: 'bill',
       })),
     ...payments
-      .filter((p: any) => p.status === 'Paid')
-      .sort((a: any, b: any) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime())
+      .filter((p: any) => p.status === 'Paid' && !billIds.has(p.id))
+      .sort((a: any, b: any) => toTimeMs(b.createdAt) - toTimeMs(a.createdAt))
       .map((p: any) => ({
         id: p.id,
         month: p.forMonth,
@@ -163,6 +184,28 @@ export default function BillsScreen() {
     Alert.alert('Success', message);
   };
 
+  // Merchant payment details. Falls back to the values baked into the app when
+  // the admin-only settings doc is not readable (as it is for customers).
+  const upiId: string = appSettings?.paymentUpiId || DEFAULT_UPI_ID;
+  const upiName: string = appSettings?.paymentUpiName || DEFAULT_UPI_NAME;
+  // The phone shown next to the UPI id is derived from the UPI id itself so the
+  // QR, the UPI id and the number always stay in sync.
+  const upiPhone: string = /^\d{10}$/.test(String(upiId).split('@')[0])
+    ? String(upiId).split('@')[0]
+    : '9972505709';
+
+  // QR image (same renderer used elsewhere in the app) encoding the UPI payment
+  // request with the bill amount. The customer scans it with any UPI app.
+  const buildUpiQrUrl = (amount: any) =>
+    `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(
+      `upi://pay?pa=${upiId}&pn=${encodeURIComponent(upiName)}&am=${amount}&cu=INR&tn=${encodeURIComponent('Bill Payment')}`
+    )}`;
+
+  const copyValue = async (label: string, value: string) => {
+    await Clipboard.setStringAsync(value);
+    Alert.alert('Copied', `${label} copied.`);
+  };
+
   const handleUploadScreenshot = async (bill: any) => {
     setBillForPayment(bill);
     setPaymentAmount(bill.totalAmount?.toString() || '');
@@ -170,8 +213,10 @@ export default function BillsScreen() {
   };
 
   const handleProcessPaymentUpload = async () => {
-    if (!paymentAmount || isNaN(Number(paymentAmount)) || Number(paymentAmount) <= 0) {
-      Alert.alert('Invalid Amount', 'Please enter a valid payment amount.');
+    // The amount comes from the bill itself — the customer cannot change it.
+    const amount = Number(billForPayment?.totalAmount ?? 0);
+    if (!billForPayment || !amount || amount <= 0) {
+      Alert.alert('Invalid Bill', 'This bill has no valid amount. Please contact support.');
       return;
     }
 
@@ -191,17 +236,18 @@ export default function BillsScreen() {
       setIsUploading(true);
       const publicUrl = await uploadImage(result.assets[0].uri, `payment_screenshots/${user?.phone}_${Date.now()}.jpg`);
 
-      const updatedBills = bills.map((b: any) =>
-        b.id === billForPayment.id ? { ...b, paymentProof: publicUrl, paidAmount: Number(paymentAmount) } : b
+      await mutateBills(user?.phone, (list) =>
+        list.map((b: any) =>
+          b.id === billForPayment.id ? { ...b, paymentProof: publicUrl, paidAmount: amount } : b
+        )
       );
-      await updateCustomerBill(user?.phone, updatedBills);
       
       setIsPaymentAmountModalOpen(false);
       setPaymentAmount('');
       setBillForPayment(null);
       Alert.alert('Uploaded!', 'Screenshot sent. Admin will verify and mark your bill as paid.');
     } catch (e: any) {
-      Alert.alert('Error', e.message || 'Upload failed.');
+      Alert.alert('Error', getErrorMessage(e, 'Upload failed. Please try again.'));
     } finally {
       setIsUploading(false);
     }
@@ -278,28 +324,10 @@ export default function BillsScreen() {
                     <View style={styles.actionRow}>
                       <TouchableOpacity
                         style={styles.payBtn}
-                        onPress={() => {
-                          const upiId = appSettings?.paymentUpiId || '9972505709@ibl';
-                          const upiName = appSettings?.paymentUpiName || 'Akhil KS';
-                          const amount = bill.totalAmount;
-                          
-                          // Try generic UPI intent first
-                          const upiUrl = `upi://pay?pa=${upiId}&pn=${encodeURIComponent(upiName)}&am=${amount}&cu=INR&tn=Bill Payment`;
-                          
-                          Linking.openURL(upiUrl).catch(() => {
-                            // Fallback: Show UPI ID for manual payment
-                            Alert.alert(
-                              'UPI Payment',
-                              `Pay ₹${amount} to:\n\nUPI ID: ${upiId}\nName: ${upiName}\n\nOr use any UPI app to scan/pay manually.`,
-                              [
-                                { text: 'OK', style: 'default' }
-                              ]
-                            );
-                          });
-                        }}
+                        onPress={() => setPayInfoBill(bill)}
                       >
                         <CreditCard size={15} color="#FFF" />
-                        <Text style={styles.payBtnText}>Pay ₹{bill.totalAmount} via UPI</Text>
+                        <Text style={styles.payBtnText}>Pay ₹{bill.totalAmount}</Text>
                       </TouchableOpacity>
                       <TouchableOpacity
                         style={styles.uploadBtn}
@@ -339,7 +367,7 @@ export default function BillsScreen() {
                         {bill.source === 'payment' ? bill.paperName : bill.month}
                       </Text>
                       <Text style={styles.billDate}>
-                        Paid: {new Date(bill.paidAt || bill.date).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}
+                        Paid: {formatBillDate(bill.paidAt || bill.date)}
                       </Text>
                     </View>
                     <View style={[styles.amountBadge, { backgroundColor: '#DCFCE7' }]}>
@@ -396,9 +424,8 @@ export default function BillsScreen() {
                   placeholder="0.00"
                   placeholderTextColor="#94A3B8"
                   value={paymentAmount}
-                  onChangeText={setPaymentAmount}
+                  editable={false}
                   keyboardType="decimal-pad"
-                  autoFocus
                 />
               </View>
               {billForPayment && (
@@ -432,6 +459,89 @@ export default function BillsScreen() {
         </KeyboardAvoidingView>
       </Modal>
 
+      {/* UPI / QR Payment Sheet */}
+      <Modal
+        visible={!!payInfoBill}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setPayInfoBill(null)}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={styles.paySheet}>
+            <View style={styles.paySheetHeader}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <QrCode size={20} color="#2563EB" />
+                <Text style={styles.paySheetTitle}>Pay ₹{payInfoBill?.totalAmount}</Text>
+              </View>
+              <TouchableOpacity style={styles.paySheetClose} onPress={() => setPayInfoBill(null)}>
+                <X size={18} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 4 }}>
+              <View style={styles.payQrBox}>
+                {payInfoBill ? (
+                  <Image
+                    source={{ uri: buildUpiQrUrl(payInfoBill.totalAmount) }}
+                    style={styles.payQrImage}
+                    resizeMode="contain"
+                  />
+                ) : null}
+              </View>
+              <Text style={styles.payQrHint}>
+                Scan this QR with any UPI app (GPay / PhonePe / Paytm) to pay ₹{payInfoBill?.totalAmount}.
+              </Text>
+
+              <View style={styles.payDetailRow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.payDetailLabel}>UPI ID</Text>
+                  <Text style={styles.payDetailValue} selectable>{upiId}</Text>
+                </View>
+                <TouchableOpacity style={styles.payCopyBtn} onPress={() => copyValue('UPI ID', upiId)}>
+                  <Copy size={14} color="#2563EB" />
+                  <Text style={styles.payCopyText}>Copy</Text>
+                </TouchableOpacity>
+              </View>
+
+              <View style={styles.payDetailRow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.payDetailLabel}>Phone Number</Text>
+                  <Text style={styles.payDetailValue} selectable>{upiPhone}</Text>
+                </View>
+                <TouchableOpacity style={styles.payCopyBtn} onPress={() => copyValue('Phone number', upiPhone)}>
+                  <Phone size={14} color="#2563EB" />
+                  <Text style={styles.payCopyText}>Copy</Text>
+                </TouchableOpacity>
+              </View>
+
+              <Text style={styles.payNote}>
+                Pay to the UPI ID above, then tap “Upload Screenshot” so the admin can verify your payment.
+              </Text>
+
+              <View style={{ flexDirection: 'row', gap: 10, marginTop: 6 }}>
+                <TouchableOpacity
+                  style={[styles.payBtn, { backgroundColor: '#EFF6FF', borderWidth: 1, borderColor: '#BFDBFE' }]}
+                  onPress={() => setPayInfoBill(null)}
+                >
+                  <Text style={[styles.payBtnText, { color: '#2563EB' }]}>Close</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.payBtn, { flex: 2 }]}
+                  onPress={() => {
+                    const b = payInfoBill;
+                    setPayInfoBill(null);
+                    if (b) handleUploadScreenshot(b);
+                  }}
+                >
+                  <UploadCloud size={15} color="#FFF" />
+                  <Text style={styles.payBtnText}>Upload Screenshot</Text>
+                </TouchableOpacity>
+              </View>
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
       {/* DMart Style Bill Modal */}
       <Modal visible={!!selectedBill} transparent animationType="slide">
         <View style={styles.modalOverlay}>
@@ -444,7 +554,7 @@ export default function BillsScreen() {
                   <Text style={styles.dashedLine}>----------------------------------------</Text>
                   <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 4 }}>
                     <Text style={styles.receiptMeta}>BILL NO: #{selectedBill.id.slice(-8).toUpperCase()}</Text>
-                    <Text style={styles.receiptMeta}>DATE: {formatBillDate(selectedBill.date || selectedBill.createdAt)}</Text>
+                    <Text style={styles.receiptMeta}>DATE: {formatBillDate(selectedBill.date || selectedBill.createdAt || selectedBill.paidAt)}</Text>
                   </View>
                   <Text style={styles.receiptMeta}>CUSTOMER: {user?.name?.toUpperCase() || 'CUSTOMER'}</Text>
                   <Text style={styles.receiptMeta}>PHONE: {user?.phone || 'N/A'}</Text>
@@ -576,6 +686,84 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   payBtnText: { color: '#FFF', fontWeight: '700', fontSize: 14 },
+  paySheet: {
+    width: '100%',
+    backgroundColor: '#FFFFFF',
+    borderRadius: 20,
+    padding: 18,
+    maxHeight: '85%',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 10 },
+    shadowOpacity: 0.2,
+    shadowRadius: 20,
+    elevation: 10,
+  },
+  paySheetHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingBottom: 12,
+    marginBottom: 14,
+    borderBottomWidth: 1,
+    borderBottomColor: '#E2E8F0',
+  },
+  paySheetTitle: { fontSize: 17, fontWeight: '800', color: '#0F172A' },
+  paySheetClose: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: '#F1F5F9',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  payQrBox: {
+    alignSelf: 'center',
+    width: 220,
+    height: 220,
+    borderRadius: 16,
+    backgroundColor: '#F8FAFF',
+    borderWidth: 1,
+    borderColor: '#BFDBFE',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 8,
+  },
+  payQrImage: { width: 200, height: 200 },
+  payQrHint: {
+    fontSize: 12,
+    color: '#64748B',
+    textAlign: 'center',
+    marginTop: 10,
+    marginBottom: 16,
+    lineHeight: 17,
+  },
+  payDetailRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: '#F8FAFF',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#DBEAFE',
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    marginBottom: 10,
+  },
+  payDetailLabel: { fontSize: 11, fontWeight: '700', color: '#64748B' },
+  payDetailValue: { fontSize: 15, fontWeight: '800', color: '#1D4ED8', marginTop: 2, letterSpacing: 0.3 },
+  payCopyBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#EFF6FF',
+    borderWidth: 1,
+    borderColor: '#BFDBFE',
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 8,
+  },
+  payCopyText: { fontSize: 12, fontWeight: '800', color: '#2563EB' },
+  payNote: { fontSize: 12, color: '#64748B', lineHeight: 17, marginTop: 4, marginBottom: 12 },
   uploadBtn: {
     flexDirection: 'row',
     alignItems: 'center',

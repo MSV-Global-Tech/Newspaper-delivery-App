@@ -9,8 +9,8 @@ import {
   Image,
   Modal,
   Alert,
-  Share,
   Linking,
+  ActivityIndicator,
 } from 'react-native';
 import {
   Users,
@@ -41,30 +41,63 @@ import {
   Settings,
   Database,
   RefreshCw,
-  AlertTriangle,
 } from 'lucide-react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import * as ImagePicker from 'expo-image-picker';
 import { router } from 'expo-router';
 import { IMAGES, resolvePaperImage } from '../../assets/images';
 import { store } from '../../utils/store';
 import { getAdminOverviewSnapshot, setAdminOverviewSnapshot, type AdminOverviewSnapshot } from '../../utils/session';
-import { uploadNewspaperLogo, deleteImage, listenUsers, updateUser, deleteUser, saveUser } from '../../database';
-import { cleanupOldScreenshots, getCleanupStats, getStorageUsage, getInactiveUsersStats, cleanupInactiveUsers } from '../../database/cleanup';
+import { uploadNewspaperLogo, deleteImage, updateUser, deleteUser, saveUser, fetchUser, getUsersStats } from '../../database';
+import { cleanupOldScreenshots, getMaintenanceStats, type CleanupSnapshot } from '../../database/cleanup';
 import AdminVendorsTab from '../../components/AdminVendorsTab';
 import AdminCustomerBillingModal from '../../components/AdminCustomerBillingModal';
 import { getAuthInstance, db } from '../../database/firebase';
+import { getErrorMessage } from '../../utils/errorMessages';
+
+// A payment's forMonth can be written in two shapes: "2026-12" (bills/subscriptions
+// created by the admin flow) or "December 2026" (subscription checkout). The admin
+// filters by "YYYY-MM", so normalise the value to "YYYY-MM" before comparing —
+// otherwise "December 2026" never matches and that money is left out of the totals.
+function monthKey(forMonth: any): string {
+  const raw = String(forMonth ?? '').trim();
+  if (!raw) return '';
+  // Already in "YYYY-MM" form.
+  const iso = raw.match(/^(\d{4})-(\d{1,2})$/);
+  if (iso) return `${iso[1]}-${iso[2].padStart(2, '0')}`;
+  // "Month YYYY" / "Month, YYYY" form.
+  const parsed = new Date(raw);
+  if (!isNaN(parsed.getTime())) {
+    return `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, '0')}`;
+  }
+  return raw;
+}
 
 export default function AdminScreen() {
   const [isAdminVerified, setIsAdminVerified] = useState(false);
-  const [activeTab, setActiveTab] = useState<'overview' | 'customers' | 'deliveries' | 'payments' | 'papers' | 'access' | 'vendors' | 'maintenance' | 'deletion' | 'skipped'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'customers' | 'deliveries' | 'payments' | 'papers' | 'access' | 'vendors' | 'maintenance' | 'skipped'>('overview');
   const [search, setSearch] = useState('');
   const [deliveries, setDeliveries] = useState(store.getDeliveries());
   const [papersList, setPapersList] = useState(store.getPapers());
   const [adminNumbers, setAdminNumbers] = useState(store.getAdminNumbers());
   const [payments, setPayments] = useState(store.getPayments());
   const [usersList, setUsersList] = useState<any[]>([]);
+  // Cheap aggregation counts so the overview stays accurate WITHOUT downloading
+  // the whole customer list on every open.
+  const [usersTotal, setUsersTotal] = useState(0);
+  const [adminUsersCount, setAdminUsersCount] = useState(0);
+  // True once the (lazily loaded) customer list has produced its first data.
+  const [usersReady, setUsersReady] = useState(false);
+  const usersStatsAtRef = useRef(0); // last time the cheap counts were fetched
+  // The lists loaded by "Refresh Stats" on the Maintenance tab, kept so the
+  // screenshot cleanup can reuse them (0 extra reads) instead of re-downloading.
+  const maintenanceSnapshotRef = useRef<CleanupSnapshot | null>(null);
+  // Prevent rapid repeated taps of "Refresh Stats" from burning reads.
+  // 1 hour cooldown is long enough to block accidental double-taps while still
+  // allowing the admin to refresh a few times a day.
+  const lastRefreshAtRef = useRef(0);
+  const REFRESH_COOLDOWN_MS = 60 * 60 * 1000;
   const [custFilter, setCustFilter] = useState<'all' | 'active' | 'present' | 'pending'>('all');
   const [newAdminPhone, setNewAdminPhone] = useState('');
   const [newAdminName, setNewAdminName] = useState('');
@@ -140,14 +173,6 @@ export default function AdminScreen() {
     cutoffDate: new Date(),
   });
   const [isCleaning, setIsCleaning] = useState(false);
-  const [inactiveUsersStats, setInactiveUsersStats] = useState({
-    totalInactive: 0,
-    totalDeliveries: 0,
-    totalPayments: 0,
-    storageToFreeMB: 0,
-    cutoffDate: new Date(),
-  });
-  const [isCleaningUsers, setIsCleaningUsers] = useState(false);
   const [statsLoaded, setStatsLoaded] = useState(false);
 
   // Limit alerts
@@ -156,26 +181,18 @@ export default function AdminScreen() {
   const isStorageWarning = storagePercent > 70;
   const isStorageCritical = storagePercent > 90;
 
+  // Total users for the resource estimates: the live list once the Customers
+  // tab has loaded it, otherwise the cheap aggregation count.
+  const totalUsers = usersReady ? usersList.length : usersTotal;
+
   // Firestore Database: 1GB limit for text data
-  const dbUsageMB = Math.round((usersList.length * 4) / 1024); // ~4KB per user
+  const dbUsageMB = Math.round((totalUsers * 4) / 1024); // ~4KB per user
   const dbPercent = Math.round((dbUsageMB / 1024) * 100);
   const isDbWarning = dbPercent > 70;
   const isDbCritical = dbPercent > 90;
 
-  // Daily Reads: 50,000 limit
-  const estimatedReads = Math.round(usersList.length * 7); // ~7 reads per user/day
-  const readsPercent = Math.round((estimatedReads / 50000) * 100);
-  const isReadsWarning = readsPercent > 70;
-  const isReadsCritical = readsPercent > 90;
-
-  // Daily Writes: 20,000 limit
-  const estimatedWrites = Math.round(usersList.length * 3); // ~3 writes per user/day
-  const writesPercent = Math.round((estimatedWrites / 20000) * 100);
-  const isWritesWarning = writesPercent > 70;
-  const isWritesCritical = writesPercent > 90;
-
   // Firebase Auth: 50,000 sign-ins/day limit (optional layer)
-  const estimatedAuth = Math.round(usersList.length * 1); // ~1 auth per user/day
+  const estimatedAuth = Math.round(totalUsers * 1); // ~1 auth per user/day
   const authPercent = Math.round((estimatedAuth / 50000) * 100);
   const isAuthWarning = authPercent > 70;
   const isAuthCritical = authPercent > 90;
@@ -186,14 +203,61 @@ export default function AdminScreen() {
       setPapersList(store.getPapers());
       setAdminNumbers(store.getAdminNumbers());
       setPayments(store.getPayments());
+      // The customer list is owned by the store (change-gated); mirror it here.
+      setUsersList(store.getAllUsers());
+      if (store.getAdminUsersLoaded()) setUsersReady(true);
     });
     return unsubscribe;
   }, []);
 
+  // Overview totals come from a cheap Firestore aggregation (≈1 read per 1,000
+  // users) instead of downloading the whole customer list on every open.
+  //
+  // • Throttled to once per 10 min, so re-visiting the Overview tab costs ~2
+  //   reads at most (and nothing at all once the customer list is loaded).
+  // • If the aggregation is unavailable (e.g. offline), fall back to the
+  //   change-gated customer list so the numbers still populate.
+  const loadUserStats = async () => {
+    if (usersReady) return; // the customer list is already authoritative
+    if (Date.now() - usersStatsAtRef.current < 10 * 60 * 1000) return;
+    try {
+      const s = await getUsersStats();
+      usersStatsAtRef.current = Date.now();
+      setUsersTotal(s.total);
+      setAdminUsersCount(s.admins);
+    } catch {
+      store.startAdminUsers();
+    }
+  };
+
   useEffect(() => {
-    const unsubscribe = listenUsers((docs) => setUsersList(docs as any[]));
-    return unsubscribe;
-  }, []);
+    if (activeTab !== 'overview') return;
+    loadUserStats();
+  }, [activeTab]);
+
+  // Keep the change-gated lists fresh while the app is open: a cheap count probe
+  // on tab changes (throttled inside the store) picks up new customers,
+  // subscriptions and payments without reopening the app.
+  useEffect(() => {
+    store.refreshAdminDeliveries();
+    store.refreshAdminPayments();
+    store.refreshAdminUsers();
+  }, [activeTab]);
+
+  // The catalog is version-gated (no longer a live listener), so re-check it
+  // when the Papers tab opens (1 read) to pick up another admin's edit.
+  useEffect(() => {
+    if (activeTab !== 'papers') return;
+    store.refreshPapers();
+  }, [activeTab]);
+
+  // The customer list is change-gated inside the store (cached instantly, then a
+  // cheap count probe re-downloads only when it changed). Starting it is a no-op
+  // after the first time, so it is safe on every mount.
+  useEffect(() => {
+    if (activeTab !== 'customers') return;
+    store.startAdminUsers();
+  }, [activeTab]);
 
   useEffect(() => {
     getAdminOverviewSnapshot().then(setPrevOverview).catch(() => { });
@@ -215,7 +279,7 @@ export default function AdminScreen() {
       try {
         const authUid = getAuthInstance()?.currentUser?.uid;
         if (!authUid) {
-          reason = 'No Firebase Auth session on this device (authUid is null).';
+          reason = 'You are not signed in. Please login again.';
         } else {
           const snap = await db.collection('settings').doc('app').get();
           const adminUids = (snap.data() as any)?.adminUids;
@@ -228,7 +292,7 @@ export default function AdminScreen() {
           reason = `This account's UID (${authUid}) is not in settings/app.adminUids (${JSON.stringify(adminUids)}).`;
         }
       } catch (error: any) {
-        reason = `${error?.code || 'error'}: ${error?.message || ''}`;
+        reason = getErrorMessage(error, 'Could not verify your access. Please try again.');
         console.log('[Admin] Admin check failed:', error?.code, error?.message);
       }
 
@@ -254,16 +318,31 @@ export default function AdminScreen() {
   // }, [activeTab]);
 
   const loadMaintenanceStats = async () => {
+    // Cooldown: ignore repeated taps within the last hour so a quick double-tap
+    // (or someone mashing the button) can't burn your daily reads.
+    const now = Date.now();
+    if (now - lastRefreshAtRef.current < REFRESH_COOLDOWN_MS) {
+      const minsLeft = Math.ceil((REFRESH_COOLDOWN_MS - (now - lastRefreshAtRef.current)) / 60000);
+      Alert.alert(
+        'Already up to date',
+        `Stats were refreshed recently. Try again in about ${minsLeft} minute${minsLeft === 1 ? '' : 's'}.`,
+        [{ text: 'OK' }]
+      );
+      return;
+    }
     try {
-      const [usage, stats, inactiveStats] = await Promise.all([
-        getStorageUsage(),
-        getCleanupStats(),
-        getInactiveUsersStats(365), // 12 months
-      ]);
+      // One users read + one payments read (+ vendors) powers both figures.
+      const { storageUsage: usage, cleanupStats: stats, snapshot } = await getMaintenanceStats();
+      lastRefreshAtRef.current = Date.now();
       setStorageUsage(usage);
       setCleanupStats(stats);
-      setInactiveUsersStats(inactiveStats);
+      // Keep the loaded lists so the cleanup can reuse them with no extra reads.
+      maintenanceSnapshotRef.current = snapshot;
       setStatsLoaded(true);
+      // The same tap is the admin's manual list refresh: adopt the users/vendors
+      // that were just downloaded, so the Customers/Vendors lists update with
+      // 0 extra reads (the automatic check only runs once a day).
+      store.adoptAdminSnapshot(snapshot);
     } catch (error) {
       console.error('[Admin] Error loading maintenance stats:', error);
     }
@@ -281,14 +360,20 @@ export default function AdminScreen() {
           onPress: async () => {
             setIsCleaning(true);
             try {
-              const result = await cleanupOldScreenshots();
+              // Reuse the lists already loaded for the stats → 0 extra reads.
+              const result = await cleanupOldScreenshots(maintenanceSnapshotRef.current ?? undefined);
               Alert.alert(
                 result.success ? 'Cleanup Complete' : 'Cleanup Finished',
                 result.message,
                 [{ text: 'OK' }]
               );
-              // Reload stats
-              await loadMaintenanceStats();
+              // Update the on-screen figures from the cleanup result (0 reads).
+              // Inactive-user numbers are unaffected by a screenshot cleanup.
+              setStorageUsage(result.storageUsageAfter);
+              setCleanupStats(result.cleanupStatsAfter);
+              // Drop the consumed snapshot so a second cleanup re-loads fresh
+              // data instead of acting on lists that are now stale.
+              maintenanceSnapshotRef.current = null;
             } catch (error) {
               Alert.alert('Error', 'Failed to run cleanup. Please try again.');
               console.error('[Admin] Cleanup error:', error);
@@ -300,39 +385,6 @@ export default function AdminScreen() {
       ]
     );
   };
-
-  const handleCleanupInactiveUsers = async () => {
-    Alert.alert(
-      'Confirm Delete Inactive Users',
-      `This will permanently delete ${inactiveUsersStats.totalInactive} users who haven't logged in for 12 months, along with their ${inactiveUsersStats.totalDeliveries} deliveries and ${inactiveUsersStats.totalPayments} payments. This action cannot be undone.`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete',
-          style: 'destructive',
-          onPress: async () => {
-            setIsCleaningUsers(true);
-            try {
-              const result = await cleanupInactiveUsers(365); // 12 months
-              Alert.alert(
-                result.success ? 'Cleanup Complete' : 'Cleanup Finished',
-                result.message,
-                [{ text: 'OK' }]
-              );
-              // Reload stats (users list will auto-update via listenUsers)
-              await loadMaintenanceStats();
-            } catch (error) {
-              Alert.alert('Error', 'Failed to delete inactive users. Please try again.');
-              console.error('[Admin] Inactive users cleanup error:', error);
-            } finally {
-              setIsCleaningUsers(false);
-            }
-          },
-        },
-      ]
-    );
-  };
-
 
   const pickImage = async () => {
     try {
@@ -356,7 +408,7 @@ export default function AdminScreen() {
       }
     } catch (e: any) {
       console.warn('[Admin] pickImage failed:', e);
-      Alert.alert('Could Not Open Gallery', String(e?.message || e) || 'Please try again.', [
+      Alert.alert('Could Not Open Gallery', getErrorMessage(e, 'Please try again.'), [
         { text: 'OK', style: 'default' },
       ]);
     }
@@ -376,7 +428,7 @@ export default function AdminScreen() {
         ? await uploadNewspaperLogo(newPaper.imageUrl, newPaper.name)
         : '';
       if (!imageSrc) {
-        throw new Error('Image upload returned an empty URL — check Firebase Storage rules or your internet connection.');
+        throw new Error('Could not upload the image. Please check your internet connection and try again.');
       }
       store.addPaper({
         name: newPaper.name,
@@ -393,9 +445,7 @@ export default function AdminScreen() {
       ]);
     } catch (e: any) {
       console.warn('[Admin] Add paper / upload failed:', e);
-      const msg = e?.code
-        ? `${e.code}: ${e.message || 'Upload failed'}`
-        : String(e?.message || e) || 'Something went wrong while uploading the image.';
+      const msg = getErrorMessage(e, 'Something went wrong while uploading the image. Please try again.');
       Alert.alert('Could Not Save Publication', msg, [
         { text: 'Try Again', style: 'default' },
       ]);
@@ -425,15 +475,20 @@ export default function AdminScreen() {
         return;
       }
 
-      await saveUser({
+      const newUser = {
         name: newCustomer.name.trim(),
         phone: newCustomer.phone.trim(),
         address: newCustomer.address.trim(),
         isAdmin: false,
-        customerKind: 'legacy',
-        approvalStatus: 'approved',
+        customerKind: 'legacy' as const,
+        approvalStatus: 'approved' as const,
         createdAt: new Date().toISOString(),
-      });
+      };
+      await saveUser(newUser);
+
+      // Reflect it in the change-gated list instantly (0 reads) — no full
+      // re-download just to show the row the admin just added.
+      store.addUserLocal(newUser as any);
 
       Alert.alert('Success', 'Customer added successfully!');
       setIsAddCustomerModalOpen(false);
@@ -480,7 +535,7 @@ export default function AdminScreen() {
       }
     } catch (e: any) {
       console.warn('[Admin] pickEditImage failed:', e);
-      Alert.alert('Could Not Open Gallery', String(e?.message || e) || 'Please try again.', [
+      Alert.alert('Could Not Open Gallery', getErrorMessage(e, 'Please try again.'), [
         { text: 'OK', style: 'default' },
       ]);
     }
@@ -507,7 +562,7 @@ export default function AdminScreen() {
       if (editingPaper.imageUrl) {
         const uploaded = await uploadNewspaperLogo(editingPaper.imageUrl, editingPaper.name);
         if (!uploaded) {
-          throw new Error('Image upload returned an empty URL — check Firebase Storage rules or your internet connection.');
+          throw new Error('Could not upload the image. Please check your internet connection and try again.');
         }
         imageSrc = uploaded;
         if (oldCloudUrl) {
@@ -531,9 +586,7 @@ export default function AdminScreen() {
       ]);
     } catch (e: any) {
       console.warn('[Admin] Edit paper save failed:', e);
-      const msg = e?.code
-        ? `${e.code}: ${e.message || 'Save failed'}`
-        : String(e?.message || e) || 'Something went wrong while saving.';
+      const msg = getErrorMessage(e, 'Something went wrong while saving. Please try again.');
       Alert.alert('Could Not Save Changes', msg, [
         { text: 'Got It', style: 'default' },
       ]);
@@ -571,33 +624,6 @@ export default function AdminScreen() {
     router.replace('/customer/login');
   };
 
-  const exportDeliverySheets = async () => {
-    if (!deliveries.length) {
-      Alert.alert('No Deliveries', 'No delivery records found to export.');
-      return;
-    }
-    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-    const rows = [
-      ['Customer', 'Phone', 'Address', 'Publication', 'Time', 'Status', 'MonthlyPrice'],
-      ...deliveries.map((d) => [
-        d.name,
-        d.phone ?? '',
-        d.address,
-        d.paperName,
-        d.time,
-        d.status,
-        typeof d.priceMonth === 'number' && isFinite(d.priceMonth) ? d.priceMonth : '',
-      ]),
-    ];
-    const csv = rows.map((r) => r.map(esc).join(',')).join('\n');
-    try {
-      await Share.share({
-        title: 'Delivery Sheet',
-        message: csv,
-      });
-    } catch { }
-  };
-
   const monthTitle = (key: string) => {
     const [y, m] = key.split('-');
     const d = new Date(Number(y), Math.max(0, Number(m) - 1), 1);
@@ -609,7 +635,10 @@ export default function AdminScreen() {
     const d = new Date(y, m - 1 + delta, 1);
     const ny = d.getFullYear();
     const nm = String(d.getMonth() + 1).padStart(2, '0');
-    setPaymentsMonth(`${ny}-${nm}`);
+    const next = `${ny}-${nm}`;
+    setPaymentsMonth(next);
+    // The admin only holds the selected month in memory; load the new month now.
+    store.setAdminPaymentsMonth(next);
   };
 
   const normalizePhone = (phone: string) => phone.replace(/\D/g, '').slice(-10);
@@ -627,6 +656,9 @@ export default function AdminScreen() {
   const openCustomerPayments = (name: string, phone: string) => {
     setSelectedCustomer({ name, phone });
     setIsCustomerPaymentsOpen(true);
+    // The admin only holds the selected month in memory; load this customer's
+    // full history on demand so older payments appear in the billing view.
+    store.loadCustomerPayments(phone);
   };
 
   const openPaymentEditor = (customer: { name: string; phone: string }, amount?: number) => {
@@ -640,9 +672,10 @@ export default function AdminScreen() {
     setSelectedCustomer(customer);
     setIsCustomerPaymentsOpen(true);
     setIsPaymentEditorOpen(true);
+    store.loadCustomerPayments(customer.phone);
   };
 
-  const savePayment = () => {
+  const savePayment = async () => {
     if (!selectedCustomer) return;
     const amt = Number(paymentDraft.amount);
     if (!isFinite(amt) || amt <= 0) {
@@ -654,6 +687,15 @@ export default function AdminScreen() {
       Alert.alert('Invalid Phone', 'Customer phone number is missing/invalid.');
       return;
     }
+    // Tag the payment with the CUSTOMER's uid so it also appears in the
+    // customer's own app. Use the loaded list when available; otherwise fetch
+    // just this one user doc (the full list is now loaded lazily). If the
+    // customer has never logged in (no uid), leave it untagged-owner — it shows
+    // for them after their first login.
+    let targetUid = usersList.find((u) => normalizePhone(String(u.phone)) === phone)?.uid;
+    if (!targetUid) {
+      try { targetUid = (await fetchUser(phone))?.uid; } catch {}
+    }
     store.addPayment({
       customerName: selectedCustomer.name,
       customerPhone: phone,
@@ -662,14 +704,17 @@ export default function AdminScreen() {
       txnId: paymentDraft.txnId.trim(),
       status: paymentDraft.status,
       forMonth: paymentDraft.forMonth || paymentsMonth,
-    });
+    }, { uid: targetUid || undefined });
     setIsPaymentEditorOpen(false);
     setIsCustomerPaymentsOpen(true);
     setPaymentDraft({ amount: '', method: 'UPI', txnId: '', status: 'Paid', forMonth: '' });
   };
 
-  // Total Customers = All users in the system (regardless of subscriptions)
-  const totalCustomers = usersList.filter(u => !u.isAdmin && !u.isVendor).length;
+  // Total Customers = all users except admins (and vendors, if any). Uses the
+  // live list once loaded, otherwise the cheap count (total − admins).
+  const totalCustomers = usersReady
+    ? usersList.filter((u) => !u.isAdmin && !u.isVendor).length
+    : Math.max(0, usersTotal - adminUsersCount);
   
   // Active Subs = Current active deliveries/subscriptions
   const activeSubs = deliveries.length;
@@ -741,7 +786,7 @@ export default function AdminScreen() {
     const paidByPhone = new Map<string, number>();
     const pendingByPhone = new Map<string, number>();
     for (const p of payments) {
-      if (p.forMonth !== paymentsMonth) continue;
+      if (monthKey(p.forMonth) !== paymentsMonth) continue;
       const phone = normalizePhone(String(p.customerPhone));
       if (phone.length !== 10) continue;
       const amt = typeof p.amount === 'number' && isFinite(p.amount) ? p.amount : 0;
@@ -789,7 +834,7 @@ export default function AdminScreen() {
     : [];
   const selectedMonthPaid = selectedPhone
     ? payments
-      .filter((p) => p.forMonth === paymentsMonth && p.status === 'Paid' && normalizePhone(String(p.customerPhone)) === selectedPhone)
+      .filter((p) => monthKey(p.forMonth) === paymentsMonth && p.status === 'Paid' && normalizePhone(String(p.customerPhone)) === selectedPhone)
       .reduce((sum, p) => sum + (typeof p.amount === 'number' && isFinite(p.amount) ? p.amount : 0), 0)
     : 0;
   const selectedMonthDue = selectedSubs.reduce(
@@ -849,7 +894,6 @@ export default function AdminScreen() {
             { key: 'vendors', label: 'Vendors', icon: Briefcase },
             { key: 'access', label: 'Access', icon: Shield },
             { key: 'maintenance', label: 'Maintenance', icon: Settings },
-            { key: 'deletion', label: 'Deletion', icon: Trash2 },
           ] as const).map(({ key, label, icon: Icon }) => {
             const isActive = activeTab === key;
             return (
@@ -915,15 +959,6 @@ export default function AdminScreen() {
             {/* Quick Actions Panel */}
             <Text style={styles.sectionTitle}>Admin Quick Tasks</Text>
             <View style={styles.actionPanel}>
-              <TouchableOpacity style={styles.actionRow} activeOpacity={0.7} onPress={exportDeliverySheets}>
-                <View style={[styles.actionIndicator, { backgroundColor: '#10B981' }]} />
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.actionName}>Export Delivery Sheets</Text>
-                  <Text style={styles.actionDesc}>Share route sheet (CSV)</Text>
-                </View>
-                <ChevronRight size={16} color="#94A3B8" />
-              </TouchableOpacity>
-
               <TouchableOpacity style={styles.actionRow} activeOpacity={0.7} onPress={() => setActiveTab('payments')}>
                 <View style={[styles.actionIndicator, { backgroundColor: '#F59E0B' }]} />
                 <View style={{ flex: 1 }}>
@@ -940,6 +975,14 @@ export default function AdminScreen() {
           <View style={styles.container}>
 
             {(() => {
+              if (!usersReady) {
+                return (
+                  <View style={{ paddingVertical: 60, alignItems: 'center' }}>
+                    <ActivityIndicator size="large" color="#2563EB" />
+                    <Text style={{ marginTop: 12, color: '#64748B', fontSize: 13 }}>Loading customers…</Text>
+                  </View>
+                );
+              }
               const customersOnly = usersList.filter((u: any) => !u?.isAdmin);
               const presentCustomers = customersOnly.filter((u: any) => u?.customerKind !== 'legacy');
               const activeCustomers = customersOnly.filter((u: any) => u?.customerKind === 'legacy' && u?.approvalStatus === 'approved');
@@ -1050,7 +1093,19 @@ export default function AdminScreen() {
                           key={u.phone}
                           style={[styles.custCardPremium, { borderLeftWidth: 3, borderLeftColor: accentColor }]}
                           activeOpacity={0.8}
-                          onPress={() => setSelectedCustomerForBilling(u)}
+                          onPress={async () => {
+                            // Open with the list copy, then refresh just this one
+                            // customer (1 read) so the billing view shows the
+                            // current bills even though the list is count-gated.
+                            setSelectedCustomerForBilling(u);
+                            try {
+                              const fresh = await fetchUser(u.phone);
+                              if (fresh) {
+                                setSelectedCustomerForBilling({ ...u, ...fresh });
+                                store.patchUserLocal(u.phone, fresh as any);
+                              }
+                            } catch {}
+                          }}
                           onLongPress={() => {
                             Alert.alert(
                               'Delete Customer',
@@ -1068,6 +1123,8 @@ export default function AdminScreen() {
                                         return;
                                       }
                                       await deleteUser(u.phone);
+                                      store.refreshAdminDeliveries(true);
+                                      store.removeUserLocal(u.phone);
                                       Alert.alert('Deleted', `${displayName} has been permanently deleted.`);
                                     } catch (e: any) {
                                       Alert.alert('Error', 'Failed to delete customer. Please try again.');
@@ -1106,7 +1163,13 @@ export default function AdminScreen() {
                                 <TouchableOpacity
                                   style={styles.approveBtn}
                                   activeOpacity={0.85}
-                                  onPress={() => updateUser(u.phone, { customerKind: 'legacy', approvalStatus: 'approved' } as any)}
+                                  onPress={() => {
+                                    const patch = { customerKind: 'legacy', approvalStatus: 'approved' } as any;
+                                    updateUser(u.phone, patch);
+                                    // Reflect instantly (0 reads) — the row moves
+                                    // Pending → Active without a count-gated delay.
+                                    store.patchUserLocal(u.phone, patch);
+                                  }}
                                 >
                                   <Check size={10} color="#FFFFFF" />
                                   <Text style={styles.approveBtnText}>Approve</Text>
@@ -1124,6 +1187,8 @@ export default function AdminScreen() {
                                           text: 'Reject & Remove',
                                           style: 'destructive',
                                           onPress: () => deleteUser(u.phone).then(() => {
+                                            store.refreshAdminDeliveries(true);
+                                            store.removeUserLocal(u.phone);
                                             Alert.alert('Removed', `${u.name} has been removed from the customer list.`);
                                           }).catch((e) => {
                                             Alert.alert('Error', 'Failed to remove customer. Please try again.');
@@ -1216,7 +1281,10 @@ export default function AdminScreen() {
                   style={styles.modalSaveBtn}
                   onPress={() => {
                     if (editingAliasCustomer) {
-                      updateUser(editingAliasCustomer.phone, { alias: aliasText.trim() || null } as any);
+                      const patch = { alias: aliasText.trim() || null } as any;
+                      updateUser(editingAliasCustomer.phone, patch);
+                      // Reflect the new alias instantly (0 reads).
+                      store.patchUserLocal(editingAliasCustomer.phone, patch);
                       setAliasModalVisible(false);
                       setEditingAliasCustomer(null);
                       setAliasText('');
@@ -1707,7 +1775,7 @@ export default function AdminScreen() {
                         setNewAdminPhone('');
                         setNewAdminName('');
                       } catch (error: any) {
-                        Alert.alert('Cannot add admin', error?.message || 'Failed to add admin.');
+                        Alert.alert('Cannot add admin', getErrorMessage(error, 'Failed to add admin. Please try again.'));
                       }
                     }
                   }}
@@ -1763,7 +1831,7 @@ export default function AdminScreen() {
                 <TouchableOpacity
                   style={[styles.addPaperBtn, { backgroundColor: '#2563EB' }]}
                   onPress={loadMaintenanceStats}
-                  disabled={isCleaning || isCleaningUsers}
+                  disabled={isCleaning}
                 >
                   <RefreshCw size={16} color="#FFFFFF" />
                   <Text style={styles.addPaperBtnText}>Refresh Stats</Text>
@@ -1775,7 +1843,7 @@ export default function AdminScreen() {
                 <TouchableOpacity
                   style={[styles.addPaperBtn, { backgroundColor: '#2563EB', marginBottom: 16 }]}
                   onPress={loadMaintenanceStats}
-                  disabled={isCleaning || isCleaningUsers}
+                  disabled={isCleaning}
                 >
                   <RefreshCw size={16} color="#FFFFFF" />
                   <Text style={styles.addPaperBtnText}>Refresh Stats</Text>
@@ -1846,7 +1914,7 @@ export default function AdminScreen() {
                   <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
                     <View>
                       <Text style={{ fontSize: 13, color: '#64748B' }}>Total Users</Text>
-                      <Text style={{ fontSize: 18, fontWeight: '600', color: '#1E293B' }}>{usersList.length}</Text>
+                      <Text style={{ fontSize: 18, fontWeight: '600', color: '#1E293B' }}>{totalUsers}</Text>
                     </View>
                     <View>
                       <Text style={{ fontSize: 13, color: '#64748B' }}>Total Bills</Text>
@@ -1917,51 +1985,6 @@ export default function AdminScreen() {
                     ) : (
                       <Text style={{ fontSize: 11, color: '#10B981', fontWeight: '500' }}>
                         ✅ Database usage healthy (~{1024 - dbUsageMB} MB remaining)
-                      </Text>
-                    )}
-                  </View>
-                </View>
-
-                {/* Daily Operations */}
-                <View style={[
-                  { backgroundColor: '#F8FAFC', padding: 16, borderRadius: 14, borderWidth: 1, borderColor: '#E2E8F0', marginBottom: 16 },
-                  (isReadsCritical || isWritesCritical) && { backgroundColor: '#FEF2F2', borderColor: '#FECACA' },
-                  ((isReadsWarning || isWritesWarning) && !(isReadsCritical || isWritesCritical)) && { backgroundColor: '#FFFBEB', borderColor: '#FDE68A' }
-                ]}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 12 }}>
-                    <TrendingUp size={20} color={(isReadsCritical || isWritesCritical) ? '#DC2626' : (isReadsWarning || isWritesWarning) ? '#D97706' : '#2563EB'} />
-                    <Text style={{ fontSize: 15, fontWeight: '600', color: '#1E293B', marginLeft: 8 }}>Daily Operations</Text>
-                  </View>
-                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 8 }}>
-                    <View>
-                      <Text style={{ fontSize: 13, color: '#64748B' }}>Reads</Text>
-                      <Text style={[
-                        { fontSize: 16, fontWeight: '600', color: '#1E293B' },
-                        isReadsCritical && { color: '#DC2626' },
-                        isReadsWarning && !isReadsCritical && { color: '#D97706' }
-                      ]}>{estimatedReads}/50,000</Text>
-                    </View>
-                    <View>
-                      <Text style={{ fontSize: 13, color: '#64748B' }}>Writes</Text>
-                      <Text style={[
-                        { fontSize: 16, fontWeight: '600', color: '#1E293B' },
-                        isWritesCritical && { color: '#DC2626' },
-                        isWritesWarning && !isWritesCritical && { color: '#D97706' }
-                      ]}>{estimatedWrites}/20,000</Text>
-                    </View>
-                  </View>
-                  <View style={{ marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: '#E2E8F0' }}>
-                    {(isReadsCritical || isWritesCritical) ? (
-                      <Text style={{ fontSize: 11, color: '#DC2626', fontWeight: '500' }}>
-                        ⚠️ CRITICAL: Only {Math.round(50000 - estimatedReads)} reads & {Math.round(20000 - estimatedWrites)} writes remaining today
-                      </Text>
-                    ) : (isReadsWarning || isWritesWarning) ? (
-                      <Text style={{ fontSize: 11, color: '#D97706', fontWeight: '500' }}>
-                        ⚠️ WARNING: {Math.round(50000 - estimatedReads)} reads & {Math.round(20000 - estimatedWrites)} writes remaining today
-                      </Text>
-                    ) : (
-                      <Text style={{ fontSize: 11, color: '#10B981', fontWeight: '500' }}>
-                        ✅ {Math.round(50000 - estimatedReads)} reads & {Math.round(20000 - estimatedWrites)} writes remaining today
                       </Text>
                     )}
                   </View>
@@ -2048,55 +2071,6 @@ export default function AdminScreen() {
                 </Text>
               </>
             )}
-          </View>
-        )}
-
-        {activeTab === 'deletion' && (
-          <View style={styles.container}>
-            <Text style={styles.sectionTitle}>Data Deletion</Text>
-
-            {/* Inactive Users Stats */}
-            <View style={{ backgroundColor: '#FEE2E2', padding: 16, borderRadius: 14, borderWidth: 1, borderColor: '#FECACA', marginBottom: 16 }}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 8 }}>
-                <Users size={20} color="#DC2626" />
-                <Text style={{ fontSize: 15, fontWeight: '600', color: '#991B1B', marginLeft: 8 }}>Inactive Users (12+ months)</Text>
-              </View>
-              <Text style={{ fontSize: 24, fontWeight: '700', color: '#DC2626' }}>{inactiveUsersStats.totalInactive}</Text>
-              <Text style={{ fontSize: 12, color: '#991B1B', marginTop: 2 }}>
-                With {inactiveUsersStats.totalDeliveries} deliveries and {inactiveUsersStats.totalPayments} payments
-              </Text>
-            </View>
-
-            {/* Delete Inactive Users Button */}
-            <TouchableOpacity
-              style={[styles.addPaperBtn, { backgroundColor: '#991B1B', marginBottom: 12 }]}
-              onPress={handleCleanupInactiveUsers}
-              disabled={isCleaningUsers}
-            >
-              {isCleaningUsers ? (
-                <Text style={styles.addPaperBtnText}>Deleting...</Text>
-              ) : (
-                <>
-                  <Trash2 size={16} color="#FFFFFF" />
-                  <Text style={styles.addPaperBtnText}>Delete Inactive Users</Text>
-                </>
-              )}
-            </TouchableOpacity>
-
-            <Text style={{ fontSize: 11, color: '#64748B', textAlign: 'center', marginTop: 8, marginBottom: 24 }}>
-              This will permanently delete users who haven't logged in for 12 months
-            </Text>
-
-            {/* Warning Notice */}
-            <View style={{ backgroundColor: '#FEF2F2', padding: 16, borderRadius: 14, borderWidth: 1, borderColor: '#FECACA', marginBottom: 16 }}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 8 }}>
-                <AlertTriangle style={{ marginRight: 8 }} color="#DC2626" />
-                <Text style={{ fontSize: 14, fontWeight: '600', color: '#991B1B' }}>Warning</Text>
-              </View>
-              <Text style={{ fontSize: 12, color: '#991B1B', lineHeight: 18 }}>
-                Deletion actions are permanent and cannot be undone. Please verify the data before proceeding.
-              </Text>
-            </View>
           </View>
         )}
 
@@ -2946,9 +2920,7 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
     borderRadius: 8,
   },
-  badgeDelivered: { backgroundColor: '#D1FAE5' },
   badgeText: { fontSize: 10, fontWeight: '800', color: '#D97706' },
-  badgeTextDelivered: { color: '#065F46' },
 
   custActions: {
     flexDirection: 'row',
@@ -3330,27 +3302,6 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '600',
     color: '#64748B',
-  },
-  subStatusPill: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 999,
-  },
-  subStatusDelivered: {
-    backgroundColor: '#D1FAE5',
-  },
-  subStatusPending: {
-    backgroundColor: '#DBEAFE',
-  },
-  subStatusText: {
-    fontSize: 11,
-    fontWeight: '900',
-  },
-  subStatusTextDelivered: {
-    color: '#065F46',
-  },
-  subStatusTextPending: {
-    color: '#1D4ED8',
   },
   payHistoryRow: {
     flexDirection: 'row',

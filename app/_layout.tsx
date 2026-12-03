@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity, Modal, StatusBar } from 'react-native';
 import { store } from '../utils/store';
 import { getSessionUser } from '../utils/session';
+import { completePendingPayment } from '../utils/pendingPayment';
 import { checkForUpdate, type RemoteVersionInfo } from '../utils/updateChecker';
 import { Linking } from 'react-native';
 
@@ -20,6 +21,19 @@ export default function RootLayout() {
 
     // Restore session immediately (no blocking)
     restoreSession();
+
+    // Apply any subscription payment that was saved locally but never written to
+    // Firestore (for example the app was closed right after Razorpay succeeded).
+    // The record is kept and retried on the next open if this attempt fails.
+    completePendingPayment()
+      .then((completed) => {
+        if (completed) {
+          console.log('[RootLayout] Completed pending payment:', completed.paymentId);
+        }
+      })
+      .catch((error) => {
+        console.error('[RootLayout] Pending payment completion failed:', error);
+      });
 
     // Check for updates in background (non-blocking)
     checkForUpdate().then((info) => {

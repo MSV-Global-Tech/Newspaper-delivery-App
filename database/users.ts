@@ -21,6 +21,7 @@ export interface UserDoc {
   hasNewBill?: boolean; // Flag for new bill notification badge
   location?: { latitude: number; longitude: number } | null; // GPS coordinates for location verification
   detectedLocation?: string | null; // auto-detected address string at signup
+  paymentsChanged?: any; // server stamp bumped whenever a payment is added/updated/deleted
   uid?: string; // Firebase Auth UID for security
 }
 
@@ -73,6 +74,20 @@ export async function listUsers(): Promise<UserDoc[]> {
   return snap.docs.map((d: any) => d.data() as UserDoc);
 }
 
+// Same list, served from the device cache — costs 0 server reads. Used to paint
+// the admin Customers list instantly before the cheap count probe runs.
+export async function listUsersFromCache(): Promise<UserDoc[]> {
+  const snap = await db.collection(COL).get({ source: 'cache' });
+  return snap.docs.map((d: any) => d.data() as UserDoc);
+}
+
+// Cheap aggregation: how many docs are in `users`, without downloading any
+// (~1 read per 1,000 docs). Used as the change stamp for the Customers list.
+export async function getUsersCount(): Promise<number> {
+  const snap = await db.collection(COL).count().get();
+  return (snap.data() as any)?.count ?? 0;
+}
+
 export function listenUsers(callback: (docs: UserDoc[]) => void) {
   return db.collection(COL).onSnapshot(
     (snap: any) => {
@@ -83,6 +98,22 @@ export function listenUsers(callback: (docs: UserDoc[]) => void) {
       console.error('[DB] listenUsers error:', error?.code, error?.message);
     }
   );
+}
+
+// ── Cheap counts (aggregation) ──────────────────────────────────────────────
+// Returns how many documents live in the `users` collection and how many of
+// them are admin records, WITHOUT downloading any document. Firestore bills an
+// aggregation as ~1 read per 1,000 documents, so the admin overview can show
+// accurate totals without reading every customer on every open.
+export async function getUsersStats(): Promise<{ total: number; admins: number }> {
+  const [totalSnap, adminSnap] = await Promise.all([
+    db.collection(COL).count().get(),
+    db.collection(COL).where('isAdmin', '==', true).count().get(),
+  ]);
+  return {
+    total: (totalSnap.data() as any)?.count ?? 0,
+    admins: (adminSnap.data() as any)?.count ?? 0,
+  };
 }
 
 export async function updateUser(phone: string, data: Partial<UserDoc>) {
@@ -131,10 +162,10 @@ export async function deleteUser(phone: string) {
 }
 
 // ── Real-time listener for a single user (for customers to receive bill updates) ──
-export function listenUser(phone: string, callback: (data: UserDoc | null) => void) {
+export function listenUser(phone: string, callback: (data: UserDoc | null, fromCache: boolean) => void) {
   return db.collection(COL).doc(phone).onSnapshot(
     (snap: any) => {
-      callback(snap.exists ? (snap.data() as UserDoc) : null);
+      callback(snap.exists ? (snap.data() as UserDoc) : null, !!snap.metadata?.fromCache);
     },
     (error: any) => {
       console.error('[DB] listenUser error:', error?.code, error?.message);
@@ -143,8 +174,26 @@ export function listenUser(phone: string, callback: (data: UserDoc | null) => vo
 }
 
 // ── Bills Management ────────────────────────────────────────────────────────
-export async function updateCustomerBill(phone: string, bills: CustomerBill[]) {
-  await db.collection(COL).doc(phone).update({ bills });
+// Both the customer app and the admin app write the user's bills list. A plain
+// read-modify-write (read the array, change it, write the whole array back) loses
+// one side's change whenever the two overlap: whoever writes last wins.
+//
+// This reads the freshest array inside a transaction, applies `mutate`, and
+// writes the result back in the same transaction. Firestore retries the
+// transaction if another write lands in between, so neither change is dropped.
+export async function mutateBills(
+  phone: string,
+  mutate: (bills: any[]) => any[],
+  extraFields?: Record<string, any>
+): Promise<any[]> {
+  const ref = db.collection(COL).doc(phone);
+  return db.runTransaction(async (tx: any) => {
+    const snap = await tx.get(ref);
+    const current: any[] = snap.exists ? (snap.data()?.bills || []) : [];
+    const next = mutate(current);
+    tx.update(ref, { bills: next, ...(extraFields || {}) });
+    return next;
+  });
 }
 
 // ── Public Login Lookup Management ─────────────────────────────────────────

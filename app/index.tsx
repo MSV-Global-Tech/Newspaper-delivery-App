@@ -19,6 +19,13 @@ export default function IndexScreen() {
         if (!mounted) return;
 
         if (sessionUser) {
+          // A vendor is not a customer: always send them to the vendor dashboard,
+          // never the customer area. (They can still "Browse Papers" from there.)
+          if ((sessionUser as any).isVendor) {
+            console.log('[Index] Routing to vendor dashboard (vendor session)');
+            router.replace('/vendor/dashboard');
+            return;
+          }
           console.log('[Index] Routing to home (session valid)');
           router.replace('/customer/bottom_nav/home');
           return;

@@ -1,4 +1,4 @@
-import { View, Text, ScrollView, TouchableOpacity, StatusBar, StyleSheet, Image } from 'react-native';
+import { View, Text, ScrollView, TouchableOpacity, StatusBar, StyleSheet, Image, Alert } from 'react-native';
 import { useLocalSearchParams, router } from 'expo-router';
 import { ArrowLeft } from 'lucide-react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -154,7 +154,18 @@ export default function NewspaperDetailScreen() {
             isSubscribed && { backgroundColor: '#16A34A' },
             paper.category === 'Magazine' && !isSubscribed && { backgroundColor: '#9333EA' }
           ]}
-          onPress={() => !isSubscribed && router.push(`/customer/subscribe/${newspaper_id}` as any)}
+          onPress={() => {
+            if (isSubscribed) return;
+            const u = store.getUser();
+            if (u?.isVendor) {
+              Alert.alert(
+                'Customer account needed',
+                'Vendors cannot book papers. To subscribe, please create a customer account with a different phone number.'
+              );
+              return;
+            }
+            router.push(`/customer/subscribe/${newspaper_id}` as any);
+          }}
           activeOpacity={isSubscribed ? 1 : 0.85}
         >
           <Text style={styles.subscribeBtnText}>

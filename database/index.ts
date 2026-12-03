@@ -4,11 +4,11 @@
  */
 
 export { db } from './firebase';
-export { listenDeliveries, addDelivery, seedDeliveries } from './deliveries';
+export { listenDeliveries, addDelivery, seedDeliveries, listenDeliveriesStamp, fetchDeliveries, fetchDeliveriesFromCache, fetchAllDeliveries, fetchAllDeliveriesFromCache, fetchDeliveriesCount } from './deliveries';
 export type { DeliveryDoc } from './deliveries';
-export { saveUser, fetchUser, listUsers, listenUsers, updateUser, deleteUser, listenUser, updateCustomerBill, fetchPublicLoginLookup, findPublicLoginLookupByEmail, createPublicLoginLookup, deletePublicLoginLookup } from './users';
+export { saveUser, fetchUser, listUsers, listUsersFromCache, getUsersCount, listenUsers, getUsersStats, updateUser, deleteUser, listenUser, mutateBills, fetchPublicLoginLookup, findPublicLoginLookupByEmail, createPublicLoginLookup, deletePublicLoginLookup } from './users';
 export type { UserDoc, PublicLoginLookupDoc } from './users';
-export { listenPapers, addPaper, updatePaper, deletePaper, seedPapers } from './papers';
+export { listenPapers, addPaper, updatePaper, deletePaper, seedPapers, isCatalogComplete, fetchPapersFromServer, fetchPapersFromCache } from './papers';
 export type { NewspaperDoc } from './papers';
 export {
   listenAdminNumbers,
@@ -17,10 +17,12 @@ export {
   addAdminNumber,
   removeAdminNumber,
   seedSettings,
+  getPapersVersion,
+  setPapersVersion,
 } from './settings';
 export type { AdminUserDoc, AppSettingsDoc } from './settings';
 export { uploadNewspaperLogo, uploadImage, deleteImage } from './storageHelper';
-export { listenPayments, addPayment, updatePayment } from './payments';
+export { listenPayments, listenPaymentsForMonth, addPayment, updatePayment, deletePayment, fetchPayments, fetchPaymentsFromCache, fetchPaymentsForCustomer, fetchPaymentsForMonth, fetchPaymentsForMonthFromCache, fetchPaymentsCountForMonth } from './payments';
 export type { PaymentDoc } from './payments';
 export {
   PAPERS_CATALOG,
@@ -32,6 +34,9 @@ export {
   saveVendor,
   fetchVendorById,
   fetchVendorByCode,
+  fetchAllVendors,
+  fetchAllVendorsFromCache,
+  fetchVendorsCount,
   listenVendors,
   listenVendor,
   updateVendor,
