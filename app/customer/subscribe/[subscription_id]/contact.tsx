@@ -140,7 +140,7 @@ export default function ContactScreen() {
           <TouchableOpacity style={styles.contactItem} onPress={handleMessageOwner}>
             <View style={styles.iconContainer}>
               <Image 
-                source={{ uri: 'https://raw.githubusercontent.com/WalkxCode/dashboard-icons/main/png/whatsapp.png' }}
+                source={IMAGES['whatsapp.webp']}
                 style={styles.whatsappLogo}
                 resizeMode="contain"
               />

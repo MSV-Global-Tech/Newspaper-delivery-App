@@ -19,6 +19,7 @@ import { uploadImage } from '../../../database/storageHelper';
 import { mutateBills, updateUser } from '../../../database/users';
 import { store } from '../../../utils/store';
 import { getErrorMessage } from '../../../utils/errorMessages';
+import AdBanner from '../../../components/AdBanner';
 import {
   FileText,
   CreditCard,
@@ -389,6 +390,9 @@ export default function BillsScreen() {
             )}
           </>
         )}
+
+        {/* Single banner, only when the current tab has content (keeps empty state clean) */}
+        {((activeTab === 'unpaid' && unpaidBills.length > 0) || (activeTab === 'history' && paidBills.length > 0)) && <AdBanner />}
       </ScrollView>
 
       {/* Payment Amount Modal */}

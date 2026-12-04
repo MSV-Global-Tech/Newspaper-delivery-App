@@ -79,16 +79,24 @@ export default function RootLayout() {
         <Stack.Screen name="vendor" options={{ headerShown: false }} />
       </Stack>
 
-      {/* Show update modal only if mandatory update is available */}
-      {updateInfo && updateInfo.mandatory && (
-        <Modal visible={true} transparent animationType="fade">
+      {/* Single in-app update prompt, shown on every screen. Handles both
+          mandatory and optional updates; optional ones can be dismissed. */}
+      {!!updateInfo && (
+        <Modal
+          visible
+          transparent
+          animationType="fade"
+          onRequestClose={() => { if (!updateInfo?.mandatory) setUpdateInfo(null); }}
+        >
           <StatusBar barStyle="light-content" backgroundColor="#2563EB" />
           <View style={styles.updateOverlay}>
             <View style={styles.updateCard}>
               <View style={styles.updateIcon}>
                 <Text style={{ fontSize: 48 }}>🚀</Text>
               </View>
-              <Text style={styles.updateTitle}>Update Required</Text>
+              <Text style={styles.updateTitle}>
+                {updateInfo.mandatory ? 'Update Required' : 'Update Available!'}
+              </Text>
               <Text style={styles.updateSubtitle}>
                 Download the latest version of newspaper delivery
               </Text>
@@ -100,6 +108,16 @@ export default function RootLayout() {
               >
                 <Text style={styles.updateBtnText}>Download Update</Text>
               </TouchableOpacity>
+
+              {!updateInfo.mandatory && (
+                <TouchableOpacity
+                  style={styles.updateLaterBtn}
+                  activeOpacity={0.7}
+                  onPress={() => setUpdateInfo(null)}
+                >
+                  <Text style={styles.updateLaterText}>Later</Text>
+                </TouchableOpacity>
+              )}
             </View>
           </View>
         </Modal>
@@ -155,6 +173,16 @@ const styles = StyleSheet.create({
   updateBtnText: {
     color: '#FFFFFF',
     fontSize: 16,
+    fontWeight: '600',
+  },
+  updateLaterBtn: {
+    paddingVertical: 12,
+    alignItems: 'center',
+    marginTop: 4,
+  },
+  updateLaterText: {
+    color: '#94A3B8',
+    fontSize: 14,
     fontWeight: '600',
   },
 });

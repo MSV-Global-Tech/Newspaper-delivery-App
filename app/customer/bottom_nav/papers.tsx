@@ -4,6 +4,7 @@ import { Calendar, CreditCard, ChevronRight, ArrowLeft } from 'lucide-react-nati
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { router } from 'expo-router';
 import { store } from '../../../utils/store';
+import AdBanner from '../../../components/AdBanner';
 
 const ACTIONS = [
   { label: 'Calendar', icon: Calendar },
@@ -167,6 +168,9 @@ export default function SubscriptionsScreen() {
               <Text style={{ color: '#9CA3AF', fontSize: 12, marginTop: 4 }}>Subscribe to a newspaper to see it here</Text>
             </View>
           )}
+
+          {/* Single banner, only when there are subscriptions (keeps the empty page clean) */}
+          {activeSubs.length > 0 && <AdBanner />}
 
           <View style={{ height: 24 }} />
         </View>

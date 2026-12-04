@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -22,6 +22,8 @@ import { Paths, File } from 'expo-file-system';
 import * as MediaLibrary from 'expo-media-library/legacy';
 import { uploadImage } from '../../../database/storageHelper';
 import { TERMS_SECTIONS, PRIVACY_SECTIONS } from '../../../utils/legal';
+import AdBanner from '../../../components/AdBanner';
+import { InterstitialAd, AdEventType, TestIds } from 'react-native-google-mobile-ads';
 import {
   User,
   MapPin,
@@ -53,17 +55,49 @@ import { mutateBills, deleteUser } from '../../../database/users';
 import { getCurrentAuthUser, reauthenticateCurrentUser, deleteCurrentAuthAccount } from '../../../database/firebase';
 import { getErrorMessage } from '../../../utils/errorMessages';
 
+// Real AdMob interstitial unit for Android. iOS falls back to Google's test unit.
+const INTERSTITIAL_UNIT_ID =
+  Platform.OS === 'android'
+    ? 'ca-app-pub-3708607837156422/6717767104'
+    : TestIds.INTERSTITIAL;
+
 export default function ProfileScreen() {
   const [user, setUser] = useState(store.getUser());
   const [deliveries, setDeliveries] = useState(store.getDeliveries());
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [isTermsModalOpen, setIsTermsModalOpen] = useState(false);
-  const [appVersion, setAppVersion] = useState('1.0.5');
+  const [appVersion, setAppVersion] = useState('1.0.2');
   const [appSettings, setAppSettings] = useState(store.getAppSettings());
   // Delete-account confirmation (password re-auth)
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [deletePassword, setDeletePassword] = useState('');
   const [deleteLoading, setDeleteLoading] = useState(false);
+
+  // ── Interstitial ad (preloaded, shown when the top-right Edit button is tapped) ──
+  const interstitialRef = useRef<InterstitialAd | null>(null);
+  const interstitialLoadedRef = useRef(false);
+
+  useEffect(() => {
+    const interstitial = InterstitialAd.createForAdRequest(INTERSTITIAL_UNIT_ID, {
+      requestNonPersonalizedAdsOnly: true,
+    });
+    interstitialRef.current = interstitial;
+
+    const unsubLoaded = interstitial.addAdEventListener(AdEventType.LOADED, () => {
+      interstitialLoadedRef.current = true;
+    });
+    const unsubClosed = interstitial.addAdEventListener(AdEventType.CLOSED, () => {
+      interstitialLoadedRef.current = false;
+      interstitial.load(); // preload the next one
+    });
+
+    interstitial.load();
+
+    return () => {
+      unsubLoaded();
+      unsubClosed();
+    };
+  }, []);
 
   // Editable fields in modal
   const [editName, setEditName] = useState('');
@@ -181,6 +215,15 @@ export default function ProfileScreen() {
     setEditPincode(addressParts[3] || '');
     
     setIsEditModalOpen(true);
+  };
+
+  // Top-right Edit button: show the full-page interstitial (if loaded), then open the modal.
+  const handleEditPress = () => {
+    const interstitial = interstitialRef.current;
+    if (interstitial && interstitialLoadedRef.current) {
+      interstitial.show();
+    }
+    openEditModal();
   };
 
   const handleSaveModal = () => {
@@ -399,7 +442,7 @@ export default function ProfileScreen() {
 
           <TouchableOpacity
             style={styles.editHeaderBtn}
-            onPress={openEditModal}
+            onPress={handleEditPress}
             activeOpacity={0.8}
           >
             <View style={styles.editHeaderPill}>
@@ -608,6 +651,9 @@ export default function ProfileScreen() {
           </TouchableOpacity>
         </View>
 
+        {/* Single banner between "Are You a Vendor?" and Billing & History */}
+        <AdBanner />
+
         {/* ── PREFERENCES ── */}
         <View style={styles.sectionCard}>
           <Text style={styles.sectionHeaderTitle}>Subscription Controls</Text>
@@ -688,7 +734,7 @@ export default function ProfileScreen() {
         </TouchableOpacity>
 
         <View style={{ alignItems: 'center', marginTop: 20 }}>
-          <Text style={styles.versionFooter}>Newspaper Delivery • v1.0.5</Text>
+          <Text style={styles.versionFooter}>Newspaper Delivery • v1.0.2</Text>
           <Text style={{ fontSize: 11, color: '#64748B', fontWeight: '800', marginTop: 4 }}>
             Developed by MSV Global Tech
           </Text>

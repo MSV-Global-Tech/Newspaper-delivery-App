@@ -9,9 +9,9 @@ import {
   Alert,
   Linking,
   Dimensions,
-  Modal,
   Animated,
   Share,
+  Platform,
 } from 'react-native';
 import {
   Bell,
@@ -26,7 +26,15 @@ import { router } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useState, useEffect, useRef } from 'react';
 import { store } from '../../../utils/store';
-import { checkForUpdate, type RemoteVersionInfo } from '../../../utils/updateChecker';
+import AdBanner from '../../../components/AdBanner';
+import { IMAGES } from '../../../assets/images';
+import { InterstitialAd, AdEventType, TestIds } from 'react-native-google-mobile-ads';
+
+// Real AdMob interstitial unit for Android. iOS falls back to Google's test unit.
+const INTERSTITIAL_UNIT_ID =
+  Platform.OS === 'android'
+    ? 'ca-app-pub-3708607837156422/6717767104'
+    : TestIds.INTERSTITIAL;
 
 
 
@@ -38,7 +46,7 @@ const QUICK_ACTIONS: any[] = [
     id: 'whatsapp',
     label: 'WhatsApp',
     isImage: true,
-    imageSrc: { uri: 'https://raw.githubusercontent.com/WalkxCode/dashboard-icons/main/png/whatsapp.png' },
+    imageSrc: IMAGES['whatsapp.webp'],
     bg: '#E8FBF0',
     color: '#25D366'
   },
@@ -93,18 +101,8 @@ export default function HomeScreen() {
   const [deliveries, setDeliveries] = useState(store.getDeliveries());
   const [papers, setPapers] = useState(store.getPapers());
   const [appSettings, setAppSettings] = useState(store.getAppSettings());
-  const [updateInfo, setUpdateInfo] = useState<RemoteVersionInfo | null>(null);
   const [showBillAlert, setShowBillAlert] = useState(false);
   const [unpaidBillsCount, setUnpaidBillsCount] = useState(0);
-
-  // ── Check for updates from GitHub on mount (production only) ────────────────
-  useEffect(() => {
-    if (!__DEV__) {
-      checkForUpdate().then((info) => {
-        if (info) setUpdateInfo(info);
-      });
-    }
-  }, []);
 
   const contactAgent = () => {
     Linking.openURL('tel:9972505709');
@@ -176,6 +174,32 @@ export default function HomeScreen() {
     return () => clearInterval(interval);
   }, []);
 
+  // ── Interstitial ad (preloaded, shown when "My Address" quick action is tapped) ──
+  const interstitialRef = useRef<InterstitialAd | null>(null);
+  const interstitialLoadedRef = useRef(false);
+
+  useEffect(() => {
+    const interstitial = InterstitialAd.createForAdRequest(INTERSTITIAL_UNIT_ID, {
+      requestNonPersonalizedAdsOnly: true,
+    });
+    interstitialRef.current = interstitial;
+
+    const unsubLoaded = interstitial.addAdEventListener(AdEventType.LOADED, () => {
+      interstitialLoadedRef.current = true;
+    });
+    const unsubClosed = interstitial.addAdEventListener(AdEventType.CLOSED, () => {
+      interstitialLoadedRef.current = false;
+      interstitial.load(); // preload the next one
+    });
+
+    interstitial.load();
+
+    return () => {
+      unsubLoaded();
+      unsubClosed();
+    };
+  }, []);
+
   const handleQuickAction = (action: any) => {
     if (action.id === 'call') {
       contactAgent();
@@ -190,6 +214,11 @@ export default function HomeScreen() {
       return;
     }
     if (action.id === 'address') {
+      // Show the full-page interstitial (if loaded), then open the profile.
+      const interstitial = interstitialRef.current;
+      if (interstitial && interstitialLoadedRef.current) {
+        interstitial.show();
+      }
       router.push('/customer/bottom_nav/profile');
       return;
     }
@@ -212,36 +241,6 @@ export default function HomeScreen() {
     <SafeAreaView style={{ flex: 1, backgroundColor: '#FFFFFF' }} edges={['top', 'left', 'right']}>
       <StatusBar barStyle="dark-content" backgroundColor="#FFFFFF" animated={true} />
 
-      {/* ── IN-APP UPDATE MODAL ─────────────────────────────────────────── */}
-      <Modal
-        visible={!!updateInfo}
-        transparent
-        animationType="fade"
-        onRequestClose={() => { if (!updateInfo?.mandatory) setUpdateInfo(null); }}
-      >
-        <View style={styles.updateOverlay}>
-          <View style={styles.updateCard}>
-            <View style={styles.updateIconRow}>
-              <Text style={{ fontSize: 36 }}>🚀</Text>
-            </View>
-            <Text style={styles.updateTitle}>Update Available!</Text>
-            <Text style={{ fontSize: 14, color: '#64748B', marginTop: 8, textAlign: 'center' }}>Download the latest version of newspaper delivery</Text>
-
-            <TouchableOpacity
-              style={styles.updateBtn}
-              activeOpacity={0.85}
-              onPress={() => Linking.openURL(updateInfo?.downloadUrl || '')}
-            >
-              <Text style={styles.updateBtnText}>Download Update</Text>
-            </TouchableOpacity>
-
-            <Text style={styles.updateMandatoryNote}>
-              This update is required to continue using the app.
-            </Text>
-          </View>
-        </View>
-      </Modal>
-
       {/* ── CLEAN WHITE TOP HEADER ──────────────── */}
       <View style={styles.topHeader}>
         <View style={{ flex: 1 }}>
@@ -254,9 +253,16 @@ export default function HomeScreen() {
           style={styles.bellBtn}
           activeOpacity={0.7}
           onPress={() => {
+            const interstitial = interstitialRef.current;
+            const showAd = () => {
+              if (interstitial && interstitialLoadedRef.current) interstitial.show();
+            };
             if (unpaidBillsCount > 0) {
+              // Only when opening the notification panel, never when closing it.
+              if (!showBillAlert) showAd();
               setShowBillAlert(!showBillAlert);
             } else {
+              showAd();
               router.push('/customer/bottom_nav/bills');
             }
           }}
@@ -595,7 +601,7 @@ export default function HomeScreen() {
                 onPress={whatsappAgent}
               >
                 <Image
-                  source={{ uri: 'https://raw.githubusercontent.com/WalkxCode/dashboard-icons/main/png/whatsapp.png' }}
+                  source={IMAGES['whatsapp.webp']}
                   style={{ width: 14, height: 14 }}
                 />
                 <Text style={[styles.contactBtnText, { color: '#15803D' }]}>WhatsApp</Text>
@@ -603,6 +609,8 @@ export default function HomeScreen() {
               </TouchableOpacity>
             </View>
           </View>
+
+          <AdBanner />
 
           <View style={[styles.sectionHeader, { marginTop: 14 }]}>
             <Text style={styles.sectionTitle}>Share with Friends</Text>
@@ -1005,98 +1013,6 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: '#64748B',
     letterSpacing: 0.2,
-  },
-
-  /* ── Update Modal ──────────────────────────────── */
-  updateOverlay: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.55)',
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingHorizontal: 24,
-  },
-  updateCard: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 20,
-    padding: 24,
-    width: '100%',
-    alignItems: 'center',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 10 },
-    shadowOpacity: 0.15,
-    shadowRadius: 20,
-    elevation: 12,
-  },
-  updateIconRow: {
-    width: 68,
-    height: 68,
-    backgroundColor: '#EFF6FF',
-    borderRadius: 34,
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginBottom: 14,
-  },
-  updateTitle: {
-    fontSize: 20,
-    fontWeight: '800',
-    color: '#0F172A',
-    marginBottom: 4,
-  },
-  updateVersion: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: '#2563EB',
-    marginBottom: 16,
-  },
-  updateNotesBox: {
-    width: '100%',
-    backgroundColor: '#F8FAFC',
-    borderRadius: 10,
-    padding: 12,
-    marginBottom: 18,
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-  },
-  updateNotesTitle: {
-    fontSize: 11,
-    fontWeight: '800',
-    color: '#64748B',
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
-    marginBottom: 5,
-  },
-  updateNotesText: {
-    fontSize: 13,
-    color: '#334155',
-    lineHeight: 19,
-  },
-  updateBtn: {
-    width: '100%',
-    backgroundColor: '#2563EB',
-    borderRadius: 12,
-    paddingVertical: 14,
-    alignItems: 'center',
-    marginBottom: 10,
-  },
-  updateBtnText: {
-    color: '#FFFFFF',
-    fontSize: 15,
-    fontWeight: '800',
-  },
-  updateRemindBtn: {
-    paddingVertical: 8,
-  },
-  updateRemindText: {
-    color: '#94A3B8',
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  updateMandatoryNote: {
-    marginTop: 8,
-    fontSize: 11,
-    color: '#EF4444',
-    fontWeight: '600',
-    textAlign: 'center',
   },
 
   /* ── How It Works section (vertical point list) ──── */

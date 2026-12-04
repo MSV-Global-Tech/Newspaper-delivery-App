@@ -16,6 +16,11 @@ interface RawError {
 export const OFFLINE_MESSAGE =
   'No internet connection. Please turn on your internet and try again.';
 
+// Shown when the backend is up but temporarily cannot serve the request.
+// Kept deliberately generic so nothing about limits or plans is revealed.
+export const BUSY_MESSAGE =
+  'Our service is temporarily busy. Please try again in a little while.';
+
 // Error codes that always mean "the request never reached the server".
 const NETWORK_CODES = new Set<string>([
   'auth/network-request-failed',
@@ -23,6 +28,15 @@ const NETWORK_CODES = new Set<string>([
   'deadline-exceeded',
   'firestore/unavailable',
   'storage/retry-limit-exceeded',
+]);
+
+// Error codes that mean the backend is reachable but temporarily refusing to
+// serve the request (e.g. it is momentarily over capacity).
+const BUSY_CODES = new Set<string>([
+  'resource-exhausted',
+  'firestore/resource-exhausted',
+  'quota-exceeded',
+  'auth/quota-exceeded',
 ]);
 
 // Phrases seen in low-level fetch / native network failures.
@@ -73,6 +87,7 @@ export function getErrorMessage(
 ): string {
   if (isNetworkError(error)) return OFFLINE_MESSAGE;
   const code = String((error as RawError)?.code ?? '').toLowerCase();
+  if (code && BUSY_CODES.has(code)) return BUSY_MESSAGE;
   if (code && KNOWN_MESSAGES[code]) return KNOWN_MESSAGES[code];
   return fallback;
 }

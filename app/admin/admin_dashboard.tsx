@@ -28,7 +28,6 @@ import {
   LogOut,
   ArrowLeft,
   PlusCircle,
-  Plus,
   Image as ImageIcon,
   Phone,
   Trash2,
@@ -49,7 +48,7 @@ import { router } from 'expo-router';
 import { IMAGES, resolvePaperImage } from '../../assets/images';
 import { store } from '../../utils/store';
 import { getAdminOverviewSnapshot, setAdminOverviewSnapshot, type AdminOverviewSnapshot } from '../../utils/session';
-import { uploadNewspaperLogo, deleteImage, updateUser, deleteUser, saveUser, fetchUser, getUsersStats } from '../../database';
+import { uploadNewspaperLogo, deleteImage, updateUser, deleteUser, fetchUser, getUsersStats } from '../../database';
 import { cleanupOldScreenshots, getMaintenanceStats, type CleanupSnapshot } from '../../database/cleanup';
 import AdminVendorsTab from '../../components/AdminVendorsTab';
 import AdminCustomerBillingModal from '../../components/AdminCustomerBillingModal';
@@ -74,9 +73,54 @@ function monthKey(forMonth: any): string {
   return raw;
 }
 
+// "YYYY-MM" for the current (real) month — used to answer "billed this month?".
+function currentMonthKey(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+// createdAt is stored as a Firestore timestamp, an ISO string, or missing —
+// normalise to milliseconds for a client-side sort (0 extra reads).
+function docCreatedMs(u: any): number {
+  const v = u?.createdAt;
+  if (!v) return 0;
+  if (typeof v === 'string') {
+    const t = Date.parse(v);
+    return isFinite(t) ? t : 0;
+  }
+  if (typeof v?.seconds === 'number') return v.seconds * 1000;
+  if (typeof v?.toMillis === 'function') return v.toMillis();
+  return 0;
+}
+
+// True if this customer already has a bill for the current month.
+function billedThisMonth(u: any): boolean {
+  const bills = Array.isArray(u?.bills) ? u.bills : [];
+  const cur = currentMonthKey();
+  return bills.some((b: any) => monthKey(b?.month) === cur);
+}
+
+const AVATAR_COLORS = [
+  { bg: '#EFF6FF', text: '#2563EB' },
+  { bg: '#F0FDF4', text: '#16A34A' },
+  { bg: '#FFF7ED', text: '#EA580C' },
+  { bg: '#FAF5FF', text: '#9333EA' },
+  { bg: '#FFF1F2', text: '#E11D48' },
+  { bg: '#F0F9FF', text: '#0284C7' },
+];
+function avatarColorFor(phone?: string) {
+  return AVATAR_COLORS[(phone?.length || 0) % AVATAR_COLORS.length];
+}
+function initialsOf(name?: string) {
+  const parts = (name || 'C').trim().split(' ');
+  return parts.length >= 2
+    ? (parts[0][0] + parts[1][0]).toUpperCase()
+    : parts[0].substring(0, 2).toUpperCase();
+}
+
 export default function AdminScreen() {
   const [isAdminVerified, setIsAdminVerified] = useState(false);
-  const [activeTab, setActiveTab] = useState<'overview' | 'customers' | 'deliveries' | 'payments' | 'papers' | 'access' | 'vendors' | 'maintenance' | 'skipped'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'customers' | 'bills' | 'deliveries' | 'payments' | 'papers' | 'access' | 'vendors' | 'maintenance' | 'skipped'>('overview');
   const [search, setSearch] = useState('');
   const [deliveries, setDeliveries] = useState(store.getDeliveries());
   const [papersList, setPapersList] = useState(store.getPapers());
@@ -99,20 +143,15 @@ export default function AdminScreen() {
   const lastRefreshAtRef = useRef(0);
   const REFRESH_COOLDOWN_MS = 60 * 60 * 1000;
   const [custFilter, setCustFilter] = useState<'all' | 'active' | 'present' | 'pending'>('all');
+  const [custSort, setCustSort] = useState<'new' | 'old'>('new');
+  // Bills tab: show all billed customers, or only those with a screenshot to review.
+  const [billView, setBillView] = useState<'all' | 'shots'>('all');
   const [newAdminPhone, setNewAdminPhone] = useState('');
   const [newAdminName, setNewAdminName] = useState('');
   const [selectedCustomerForBilling, setSelectedCustomerForBilling] = useState<any>(null);
   const [editingAliasCustomer, setEditingAliasCustomer] = useState<any>(null);
   const [aliasModalVisible, setAliasModalVisible] = useState(false);
   const [aliasText, setAliasText] = useState('');
-
-  // Add Customer State
-  const [isAddCustomerModalOpen, setIsAddCustomerModalOpen] = useState(false);
-  const [newCustomer, setNewCustomer] = useState({
-    name: '',
-    phone: '',
-    address: '',
-  });
 
   // Add Paper State
   const [isAddingPaper, setIsAddingPaper] = useState(false);
@@ -451,50 +490,6 @@ export default function AdminScreen() {
       ]);
     } finally {
       setIsUploading(false);
-    }
-  };
-
-  const handleAddCustomer = async () => {
-    if (!newCustomer.name.trim()) {
-      Alert.alert('Error', 'Please enter customer name');
-      return;
-    }
-    if (!newCustomer.phone.trim() || newCustomer.phone.length !== 10) {
-      Alert.alert('Error', 'Please enter a valid 10-digit phone number');
-      return;
-    }
-    if (!newCustomer.address.trim()) {
-      Alert.alert('Error', 'Please enter delivery address');
-      return;
-    }
-
-    try {
-      const currentUser = store.getUser();
-      if (!currentUser || !currentUser.isAdmin) {
-        Alert.alert('Access Denied', 'Only admins can add customers.');
-        return;
-      }
-
-      const newUser = {
-        name: newCustomer.name.trim(),
-        phone: newCustomer.phone.trim(),
-        address: newCustomer.address.trim(),
-        isAdmin: false,
-        customerKind: 'legacy' as const,
-        approvalStatus: 'approved' as const,
-        createdAt: new Date().toISOString(),
-      };
-      await saveUser(newUser);
-
-      // Reflect it in the change-gated list instantly (0 reads) — no full
-      // re-download just to show the row the admin just added.
-      store.addUserLocal(newUser as any);
-
-      Alert.alert('Success', 'Customer added successfully!');
-      setIsAddCustomerModalOpen(false);
-      setNewCustomer({ name: '', phone: '', address: '' });
-    } catch (error) {
-      Alert.alert('Error', 'Failed to add customer. Phone number may already exist.');
     }
   };
 
@@ -888,6 +883,7 @@ export default function AdminScreen() {
           {([
             { key: 'overview', label: 'Overview', icon: TrendingUp },
             { key: 'customers', label: 'Customers', icon: UserPlus },
+            { key: 'bills', label: 'Bills', icon: FileText },
             { key: 'deliveries', label: 'Deliveries', icon: Truck },
             { key: 'payments', label: 'Payments', icon: CreditCard },
             { key: 'papers', label: 'Papers', icon: BookOpen },
@@ -988,22 +984,6 @@ export default function AdminScreen() {
               const activeCustomers = customersOnly.filter((u: any) => u?.customerKind === 'legacy' && u?.approvalStatus === 'approved');
               const pendingLegacy = customersOnly.filter((u: any) => u?.customerKind === 'legacy' && u?.approvalStatus !== 'approved');
 
-              const getInitials = (name: string) => {
-                const parts = (name || 'C').trim().split(' ');
-                return parts.length >= 2
-                  ? (parts[0][0] + parts[1][0]).toUpperCase()
-                  : parts[0].substring(0, 2).toUpperCase();
-              };
-              const avatarColors = [
-                { bg: '#EFF6FF', text: '#2563EB' },
-                { bg: '#F0FDF4', text: '#16A34A' },
-                { bg: '#FFF7ED', text: '#EA580C' },
-                { bg: '#FAF5FF', text: '#9333EA' },
-                { bg: '#FFF1F2', text: '#E11D48' },
-                { bg: '#F0F9FF', text: '#0284C7' },
-              ];
-              const getAvatarColor = (phone: string) => avatarColors[(phone?.length || 0) % avatarColors.length];
-
               // Determine which list to show based on filter
               let listToShow: any[] = [];
               if (custFilter === 'active') listToShow = activeCustomers;
@@ -1015,6 +995,21 @@ export default function AdminScreen() {
                 (u?.name || '').toLowerCase().includes(search.toLowerCase()) ||
                 (u?.phone || '').includes(search)
               );
+
+              // Not billed for this month first (a monthly to-do list), then
+              // Newest/Oldest within each group. Pure client-side sort of the
+              // list we already loaded (0 extra reads/writes).
+              const sorted = filtered.slice().sort((a: any, b: any) => {
+                const ab = billedThisMonth(a) ? 1 : 0;
+                const bb = billedThisMonth(b) ? 1 : 0;
+                if (ab !== bb) return ab - bb;
+                const av = docCreatedMs(a);
+                const bv = docCreatedMs(b);
+                if (av === 0 && bv === 0) return 0;
+                if (av === 0) return 1;
+                if (bv === 0) return -1;
+                return custSort === 'new' ? bv - av : av - bv;
+              });
 
               return (
                 <>
@@ -1045,6 +1040,28 @@ export default function AdminScreen() {
                     })}
                   </View>
 
+                  {/* Sort: Newest / Oldest (client-side, no extra reads) */}
+                  <View style={styles.custSortRow}>
+                    <View style={{ flexDirection: 'row', gap: 6 }}>
+                      {([
+                        { key: 'new', label: 'Newest' },
+                        { key: 'old', label: 'Oldest' },
+                      ] as const).map(opt => {
+                        const on = custSort === opt.key;
+                        return (
+                          <TouchableOpacity
+                            key={opt.key}
+                            onPress={() => setCustSort(opt.key)}
+                            activeOpacity={0.75}
+                            style={[styles.custSortPill, on && styles.custSortPillActive]}
+                          >
+                            <Text style={[styles.custSortText, on && styles.custSortTextActive]}>{opt.label}</Text>
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
+                  </View>
+
                   {/* Search Bar */}
                   <View style={styles.searchBox}>
                     <Search size={15} color="#94A3B8" />
@@ -1062,31 +1079,25 @@ export default function AdminScreen() {
                     )}
                   </View>
 
-                  {/* Add Customer Button */}
-                  <TouchableOpacity
-                    style={styles.addCustomerBtn}
-                    onPress={() => setIsAddCustomerModalOpen(true)}
-                    activeOpacity={0.8}
-                  >
-                    <Plus size={16} color="#FFFFFF" />
-                    <Text style={styles.addCustomerBtnText}>Add Customer</Text>
-                  </TouchableOpacity>
-
                   {/* Customer List */}
-                  {filtered.length === 0 ? (
+                  {sorted.length === 0 ? (
                     <View style={styles.custEmptyBox}>
                       <Users size={24} color="#CBD5E1" />
                       <Text style={styles.custEmptyTitle}>No customers found</Text>
                       <Text style={styles.custEmptySub}>Try a different filter or search term</Text>
                     </View>
                   ) : (
-                    filtered.map((u: any) => {
-                      const ac = getAvatarColor(u.phone);
+                    sorted.map((u: any) => {
+                      const ac = avatarColorFor(u.phone);
                       const isPending = u?.customerKind === 'legacy' && u?.approvalStatus !== 'approved';
                       const isActive = u?.customerKind === 'legacy' && u?.approvalStatus === 'approved';
                       const isRejected = u?.approvalStatus === 'rejected';
                       const accentColor = isActive ? '#16A34A' : isRejected ? '#EF4444' : isPending ? '#F59E0B' : '#2563EB';
                       const displayName = u?.alias || u?.name || 'Customer';
+                      // A "bill customer" = has at least one bill (derived, 0 extra reads).
+                      const hasBill = Array.isArray(u?.bills) && u.bills.length > 0;
+                      // Green = billed this month, red = still to bill this month.
+                      const billed = billedThisMonth(u);
 
                       return (
                         <TouchableOpacity
@@ -1138,7 +1149,7 @@ export default function AdminScreen() {
                           }}
                         >
                           <View style={[styles.custAvatar, { backgroundColor: ac.bg }]}>
-                            <Text style={[styles.custAvatarText, { color: ac.text }]}>{getInitials(u.name || 'C')}</Text>
+                            <Text style={[styles.custAvatarText, { color: ac.text }]}>{initialsOf(u.name || 'C')}</Text>
                           </View>
                           <View style={{ flex: 1, marginLeft: 10 }}>
                             <TouchableOpacity
@@ -1149,7 +1160,10 @@ export default function AdminScreen() {
                               }}
                               activeOpacity={0.7}
                             >
-                              <Text style={styles.custName}>{displayName}</Text>
+                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                                <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: billed ? '#16A34A' : '#EF4444' }} />
+                                <Text style={styles.custName}>{displayName}</Text>
+                              </View>
                               {u?.alias && u?.alias !== u?.name && (
                                 <Text style={styles.custAlias}>({u.name})</Text>
                               )}
@@ -1207,6 +1221,11 @@ export default function AdminScreen() {
                             )}
                           </View>
                           <View style={{ alignItems: 'flex-end', gap: 6 }}>
+                            {hasBill && (
+                              <View style={[styles.statusPill, { backgroundColor: '#EEF2FF', borderColor: '#C7D2FE' }]}>
+                                <Text style={[styles.statusPillText, { color: '#4338CA' }]}>Billed</Text>
+                              </View>
+                            )}
                             {isActive && (
                               <View style={[styles.statusPill, { backgroundColor: '#DCFCE7', borderColor: '#BBF7D0' }]}>
                                 <Text style={[styles.statusPillText, { color: '#15803D' }]}>✓ Active</Text>
@@ -1226,6 +1245,182 @@ export default function AdminScreen() {
                               <View style={[styles.statusPill, { backgroundColor: '#FEE2E2', borderColor: '#FECACA' }]}>
                                 <Text style={[styles.statusPillText, { color: '#DC2626' }]}>✕ Rejected</Text>
                               </View>
+                            )}
+                            <TouchableOpacity
+                              style={styles.callBtn}
+                              activeOpacity={0.8}
+                              onPress={() => Linking.openURL(`tel:${u.phone}`)}
+                            >
+                              <Phone size={13} color="#2563EB" />
+                            </TouchableOpacity>
+                          </View>
+                        </TouchableOpacity>
+                      );
+                    })
+                  )}
+                </>
+              );
+            })()}
+          </View>
+        )}
+
+        {activeTab === 'bills' && (
+          <View style={styles.container}>
+            {!usersReady ? (
+              <View style={{ paddingVertical: 60, alignItems: 'center' }}>
+                <ActivityIndicator size="large" color="#2563EB" />
+                <Text style={{ marginTop: 12, color: '#64748B', fontSize: 13 }}>Loading customers…</Text>
+              </View>
+            ) : (() => {
+              const curMonth = currentMonthKey();
+
+              // Everything below is derived from the customer list we already
+              // loaded in memory — 0 extra reads/writes.
+              const rows = usersList
+                .filter((u: any) => !u?.isAdmin && Array.isArray(u?.bills) && u.bills.length > 0)
+                .map((u: any) => {
+                  const bills = u.bills as any[];
+                  const unpaid = bills
+                    .filter((b: any) => b?.status !== 'Paid')
+                    .reduce((s: number, b: any) => s + (Number(b?.totalAmount) || 0), 0);
+                  const billedThisMonth = bills.some((b: any) => monthKey(b?.month) === curMonth);
+                  // A bill with a customer-uploaded screenshot still awaiting review.
+                  const reviewBill = bills.find((b: any) => b?.paymentProof && b?.status !== 'Paid');
+                  const lastPaid = bills
+                    .filter((b: any) => b?.status === 'Paid' && b?.paidAt)
+                    .sort((a: any, b: any) => (Date.parse(b.paidAt) || 0) - (Date.parse(a.paidAt) || 0))[0];
+                  return { u, unpaid, billedThisMonth, reviewBill, lastPaid };
+                })
+                .filter(({ u }: any) =>
+                  (u?.alias || u?.name || '').toLowerCase().includes(search.toLowerCase()) ||
+                  (u?.phone || '').includes(search)
+                );
+
+              // Not billed for this month first (so monthly billing is a to-do
+              // list), then newest customers on top.
+              rows.sort((a: any, b: any) => {
+                if (a.billedThisMonth !== b.billedThisMonth) return a.billedThisMonth ? 1 : -1;
+                const av = docCreatedMs(a.u);
+                const bv = docCreatedMs(b.u);
+                if (av !== bv) return bv - av;
+                return String(a.u?.alias || a.u?.name || '').localeCompare(String(b.u?.alias || b.u?.name || ''));
+              });
+
+              const reviewCount = rows.filter((r: any) => r.reviewBill).length;
+              // Screenshots view: only customers with an uploaded screenshot
+              // still awaiting review (derived, 0 extra reads).
+              const viewRows = billView === 'shots' ? rows.filter((r: any) => r.reviewBill) : rows;
+
+              return (
+                <>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 2 }}>
+                    <Text style={styles.sectionTitle}>Billed Customers</Text>
+                    <Text style={styles.custMeta}>{rows.length} total</Text>
+                  </View>
+
+                  {/* View: All billed customers vs. only screenshots to review */}
+                  <View style={styles.custFilterRow}>
+                    {([
+                      { key: 'all', label: 'All', count: rows.length, activeBg: '#0F172A', activeText: '#FFFFFF', dotColor: '#64748B' },
+                      { key: 'shots', label: 'Screenshots', count: reviewCount, activeBg: '#EA580C', activeText: '#FFFFFF', dotColor: '#EA580C' },
+                    ] as const).map(chip => {
+                      const isActive = billView === chip.key;
+                      return (
+                        <TouchableOpacity
+                          key={chip.key}
+                          onPress={() => setBillView(chip.key)}
+                          activeOpacity={0.75}
+                          style={[
+                            styles.custFilterChip,
+                            isActive && { backgroundColor: chip.activeBg, borderColor: chip.activeBg },
+                          ]}
+                        >
+                          <View style={[styles.custFilterDot, { backgroundColor: isActive ? chip.activeText : chip.dotColor }]} />
+                          <Text style={[styles.custFilterText, isActive && { color: chip.activeText }]}>{chip.label}</Text>
+                          <Text style={[styles.custFilterCount, isActive && { color: chip.activeText, opacity: 0.8 }]}>{chip.count}</Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </View>
+
+                  <View style={styles.searchBox}>
+                    <Search size={15} color="#94A3B8" />
+                    <TextInput
+                      placeholder="Search billed customers..."
+                      placeholderTextColor="#94A3B8"
+                      value={search}
+                      onChangeText={setSearch}
+                      style={styles.searchInput}
+                    />
+                    {search.length > 0 && (
+                      <TouchableOpacity onPress={() => setSearch('')} activeOpacity={0.7}>
+                        <X size={15} color="#94A3B8" />
+                      </TouchableOpacity>
+                    )}
+                  </View>
+
+                  {viewRows.length === 0 ? (
+                    <View style={styles.custEmptyBox}>
+                      <FileText size={24} color="#CBD5E1" />
+                      <Text style={styles.custEmptyTitle}>
+                        {billView === 'shots' ? 'No screenshots to review' : 'No billed customers yet'}
+                      </Text>
+                      <Text style={styles.custEmptySub}>
+                        {billView === 'shots'
+                          ? 'Uploaded payment screenshots will show here'
+                          : 'A customer moves here after their first bill'}
+                      </Text>
+                    </View>
+                  ) : (
+                    viewRows.map(({ u, unpaid, billedThisMonth, reviewBill, lastPaid }: any) => {
+                      const ac = avatarColorFor(u.phone);
+                      const displayName = u?.alias || u?.name || 'Customer';
+                      return (
+                        <TouchableOpacity
+                          key={u.phone}
+                          style={[styles.custCardPremium, { borderLeftWidth: 3, borderLeftColor: reviewBill ? '#F59E0B' : '#4338CA' }]}
+                          activeOpacity={0.8}
+                          onPress={async () => {
+                            setSelectedCustomerForBilling(u);
+                            try {
+                              const fresh = await fetchUser(u.phone);
+                              if (fresh) {
+                                setSelectedCustomerForBilling({ ...u, ...fresh });
+                                store.patchUserLocal(u.phone, fresh as any);
+                              }
+                            } catch {}
+                          }}
+                        >
+                          <View style={[styles.custAvatar, { backgroundColor: ac.bg }]}>
+                            <Text style={[styles.custAvatarText, { color: ac.text }]}>{initialsOf(u.name || 'C')}</Text>
+                          </View>
+                          <View style={{ flex: 1, marginLeft: 10 }}>
+                            <Text style={styles.custName}>{displayName}</Text>
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3, marginTop: 2 }}>
+                              <Phone size={9} color="#CBD5E1" />
+                              <Text style={styles.custMeta}>{u.phone}</Text>
+                            </View>
+                            <View style={{ flexDirection: 'row', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
+                              {!billedThisMonth && (
+                                <View style={[styles.statusPill, { backgroundColor: '#FEF3C7', borderColor: '#FDE68A' }]}>
+                                  <Text style={[styles.statusPillText, { color: '#92400E' }]}>● Bill this month</Text>
+                                </View>
+                              )}
+                              {reviewBill && (
+                                <View style={[styles.statusPill, { backgroundColor: '#FFEDD5', borderColor: '#FED7AA' }]}>
+                                  <Text style={[styles.statusPillText, { color: '#C2410C' }]}>Screenshot to review</Text>
+                                </View>
+                              )}
+                            </View>
+                          </View>
+                          <View style={{ alignItems: 'flex-end', gap: 6 }}>
+                            <View style={[styles.statusPill, { backgroundColor: unpaid > 0 ? '#FEE2E2' : '#DCFCE7', borderColor: unpaid > 0 ? '#FECACA' : '#BBF7D0' }]}>
+                              <Text style={[styles.statusPillText, { color: unpaid > 0 ? '#DC2626' : '#15803D' }]}>
+                                {unpaid > 0 ? `Due ₹${unpaid}` : '✓ Paid'}
+                              </Text>
+                            </View>
+                            {lastPaid && (
+                              <Text style={styles.custMeta}>Last ₹{Number(lastPaid.totalAmount) || 0}</Text>
                             )}
                             <TouchableOpacity
                               style={styles.callBtn}
@@ -1293,62 +1488,6 @@ export default function AdminScreen() {
                   }}
                 >
                   <Text style={styles.modalSaveText}>Save</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-          </View>
-        </Modal>
-
-        {/* Add Customer Modal */}
-        <Modal visible={isAddCustomerModalOpen} animationType="slide" transparent>
-          <View style={styles.modalOverlay}>
-            <View style={styles.modalContent}>
-              <Text style={styles.modalTitle}>Add Customer</Text>
-              <Text style={styles.modalSubtitle}>
-                Add a customer from your previous system
-              </Text>
-              
-              <TextInput
-                style={styles.modalInput}
-                placeholder="Full Name"
-                placeholderTextColor="#94A3B8"
-                value={newCustomer.name}
-                onChangeText={(text) => setNewCustomer({ ...newCustomer, name: text })}
-              />
-              
-              <TextInput
-                style={styles.modalInput}
-                placeholder="Phone Number (10 digits)"
-                placeholderTextColor="#94A3B8"
-                keyboardType="numeric"
-                maxLength={10}
-                value={newCustomer.phone}
-                onChangeText={(text) => setNewCustomer({ ...newCustomer, phone: text })}
-              />
-              
-              <TextInput
-                style={styles.modalInput}
-                placeholder="Delivery Address"
-                placeholderTextColor="#94A3B8"
-                value={newCustomer.address}
-                onChangeText={(text) => setNewCustomer({ ...newCustomer, address: text })}
-              />
-              
-              <View style={styles.modalButtons}>
-                <TouchableOpacity
-                  style={styles.modalCancelBtn}
-                  onPress={() => {
-                    setIsAddCustomerModalOpen(false);
-                    setNewCustomer({ name: '', phone: '', address: '' });
-                  }}
-                >
-                  <Text style={styles.modalCancelText}>Cancel</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={styles.modalSaveBtn}
-                  onPress={handleAddCustomer}
-                >
-                  <Text style={styles.modalSaveText}>Add Customer</Text>
                 </TouchableOpacity>
               </View>
             </View>
@@ -2703,6 +2842,24 @@ const styles = StyleSheet.create({
   customerStatLabel: { marginTop: 1, fontSize: 9, fontWeight: '700', color: '#94A3B8' },
 
   /* filter chips */
+  custSortRow: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: 6,
+    marginTop: -6,
+    marginBottom: 12,
+  },
+  custSortPill: {
+    paddingVertical: 5,
+    paddingHorizontal: 12,
+    borderRadius: 999,
+    backgroundColor: '#F1F5F9',
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+  },
+  custSortPillActive: { backgroundColor: '#0F172A', borderColor: '#0F172A' },
+  custSortText: { fontSize: 12, fontWeight: '600', color: '#64748B' },
+  custSortTextActive: { color: '#FFFFFF' },
   custFilterRow: {
     flexDirection: 'row',
     gap: 6,
@@ -2873,22 +3030,6 @@ const styles = StyleSheet.create({
     marginBottom: 16,
   },
   searchInput: { flex: 1, marginLeft: 8, fontSize: 14, color: '#0F172A' },
-  addCustomerBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: '#2563EB',
-    paddingVertical: 12,
-    borderRadius: 10,
-    marginBottom: 12,
-    gap: 8,
-  },
-  addCustomerBtnText: {
-    color: '#FFFFFF',
-    fontSize: 14,
-    fontWeight: '700',
-  },
-
   custCard: {
     backgroundColor: '#FFFFFF',
     borderRadius: 16,

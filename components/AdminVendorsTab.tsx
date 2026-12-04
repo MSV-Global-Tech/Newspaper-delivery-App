@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity, ScrollView, TextInput, Alert, Modal, Image, Platform, Linking, KeyboardAvoidingView } from 'react-native';
 import DateTimePicker from '@react-native-community/datetimepicker';
-import { PlusCircle, Clock, CheckCircle, FileText, X, ChevronRight, MapPin, Trash2, Search, Phone } from 'lucide-react-native';
+import { PlusCircle, Clock, CheckCircle, FileText, X, ChevronRight, ChevronLeft, MapPin, Trash2, Search, Phone } from 'lucide-react-native';
 import { store } from '../utils/store';
 import { getErrorMessage } from '../utils/errorMessages';
 import { saveVendor, updateVendor, deleteVendor, fetchVendorById, createPublicVendorLookup, ensureVendorLoginSetup, vendorEmailFor, VendorDoc, VendorBill, VendorBillItem } from '../database/vendors';
@@ -43,6 +43,8 @@ export default function AdminVendorsTab() {
   const [vendors, setVendors] = useState<VendorDoc[]>(store.getAllVendors());
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedLocationFilter, setSelectedLocationFilter] = useState<string | null>(null);
+  // Vendors list view: all vendors, or only those who sent a screenshot (pending).
+  const [vendorView, setVendorView] = useState<'all' | 'shots'>('all');
   const [isAddingVendor, setIsAddingVendor] = useState(false);
   const [newName, setNewName] = useState('');
   const [newLocation, setNewLocation] = useState('');
@@ -322,13 +324,20 @@ export default function AdminVendorsTab() {
 
   const uniqueLocations = Array.from(new Set(vendors.map(v => v.address?.trim()).filter(Boolean)));
 
+  // Vendors who sent a payment screenshot that is still awaiting approval.
+  // Derived from the in-memory list — 0 extra reads.
+  const hasPendingPayment = (v: VendorDoc) =>
+    (v.paymentHistory || []).some((p: any) => p.status === 'Pending');
+  const pendingVendorsCount = vendors.filter(hasPendingPayment).length;
+
   const filteredVendors = vendors.filter(v => {
     const matchesSearch = v.name.toLowerCase().includes(searchQuery.toLowerCase()) || 
                           v.id.toLowerCase().includes(searchQuery.toLowerCase()) ||
                           v.secretCode.toLowerCase().includes(searchQuery.toLowerCase()) ||
                           (v.address && v.address.toLowerCase().includes(searchQuery.toLowerCase()));
     const matchesLocation = selectedLocationFilter ? v.address?.trim() === selectedLocationFilter : true;
-    return matchesSearch && matchesLocation;
+    const matchesView = vendorView === 'all' ? true : hasPendingPayment(v);
+    return matchesSearch && matchesLocation && matchesView;
   });
 
   return (
@@ -352,7 +361,27 @@ export default function AdminVendorsTab() {
               onChangeText={setSearchQuery}
             />
           </View>
-          
+
+          {/* View: all vendors vs. only those who sent a payment screenshot */}
+          <View style={s.viewToggleRow}>
+            {([
+              { key: 'all', label: 'All', count: vendors.length },
+              { key: 'shots', label: 'Screenshots', count: pendingVendorsCount },
+            ] as const).map(chip => {
+              const active = vendorView === chip.key;
+              return (
+                <TouchableOpacity
+                  key={chip.key}
+                  style={[s.chipBtn, active && { backgroundColor: '#2563EB', borderColor: '#2563EB' }]}
+                  onPress={() => setVendorView(chip.key)}
+                  activeOpacity={0.75}
+                >
+                  <Text style={[s.chipTxt, active && { color: '#FFF' }]}>{chip.label} ({chip.count})</Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+
           {uniqueLocations.length > 0 && (
             <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ maxHeight: 40, marginBottom: 12 }} contentContainerStyle={s.chipContent}>
               <TouchableOpacity 
@@ -374,7 +403,13 @@ export default function AdminVendorsTab() {
           )}
 
           {filteredVendors.length === 0 ? (
-            <Text style={s.emptyTxt}>{vendors.length === 0 ? 'No vendors yet. Tap "Add Vendor" to create one.' : 'No vendors found.'}</Text>
+            <Text style={s.emptyTxt}>
+              {vendorView === 'shots'
+                ? 'No screenshots to review.'
+                : vendors.length === 0
+                ? 'No vendors yet. Tap "Add Vendor" to create one.'
+                : 'No vendors found.'}
+            </Text>
           ) : (
             filteredVendors.map(vendor => {
               const pendingCount = (vendor.paymentHistory || []).filter(p => p.status === 'Pending').length;
@@ -412,7 +447,7 @@ export default function AdminVendorsTab() {
         <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 40 }}>
           <View style={[s.headerRow, { marginBottom: 20 }]}>
             <TouchableOpacity onPress={() => setSelectedVendor(null)} style={s.backBtn}>
-              <ChevronRight size={20} color="#374151" style={{ transform: [{ rotate: '180deg' }] }} />
+              <ChevronLeft size={20} color="#374151" />
             </TouchableOpacity>
             <View style={{ flex: 1, marginLeft: 12 }}>
               <Text style={s.title}>{selectedVendor.name}</Text>
@@ -759,6 +794,7 @@ const s = StyleSheet.create({
   chipScroll: { maxHeight: 40, marginBottom: 16 },
   chipContent: { gap: 8, paddingVertical: 2 },
   chipBtn: { backgroundColor: '#F3F4F6', paddingHorizontal: 12, paddingVertical: 6, borderRadius: 12, borderWidth: 1, borderColor: '#E5E7EB', justifyContent: 'center' },
+  viewToggleRow: { flexDirection: 'row', gap: 8, marginTop: 10, marginBottom: 4 },
   chipTxt: { fontSize: 12, color: '#4B5563', fontWeight: '600' },
   callBtn: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#2563EB', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8, gap: 5, marginLeft: 8 },
   callBtnTxt: { color: '#FFF', fontSize: 12, fontWeight: '700' },

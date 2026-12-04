@@ -5,6 +5,7 @@
 export const IMAGES: Record<string, any> = {
   // ── App UI images ──
   'logo.png':       require('./logo.png'),
+  'whatsapp.webp':  require('./whatsapp.webp'),
 
   // ── Kannada newspaper logos ──
   'vijayavani.webp':       require('./vijayavani.webp'),

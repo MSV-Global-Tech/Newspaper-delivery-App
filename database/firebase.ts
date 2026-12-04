@@ -2,13 +2,10 @@
 import auth from '@react-native-firebase/auth';
 // @ts-ignore - Native Firebase modules have different TypeScript exports
 import firestore from '@react-native-firebase/firestore';
-// @ts-ignore - Native Firebase modules have different TypeScript exports
-import storage from '@react-native-firebase/storage';
 
 // Native Firebase SDK v20.5.0 - default exports are initialized instances
 const authInstance = auth();
 const dbInstance = firestore();
-const storageInstance = storage();
 
 // Some documents legitimately omit optional fields (e.g. a brand-new vendor has
 // no auth `uid` yet). By default Firestore throws "Unsupported field value:
@@ -21,7 +18,6 @@ console.log('[Firebase] Firebase modules initialized');
 
 // Native Firebase SDK - shares authentication state with @react-native-firebase/auth
 export const db = dbInstance;
-export const storageRef = storageInstance;
 export const FieldValue = firestore.FieldValue;
 
 // Firebase Auth instance for use in login/signup
@@ -64,4 +60,4 @@ export async function deleteCurrentAuthAccount(): Promise<{ ok: boolean; code?: 
   }
 }
 
-export default { db, storage: storageRef, auth: authInstance, FieldValue };
+export default { db, auth: authInstance, FieldValue };

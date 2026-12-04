@@ -2,7 +2,7 @@
   "expo": {
     "name": "Newspaper Delivery",
     "slug": "newspaper-delivery-app",
-    "version": "1.0.5",
+    "version": "1.0.2",
     "orientation": "portrait",
     "icon": "./assets/logo.png",
     "userInterfaceStyle": "light",
@@ -17,7 +17,7 @@
     },
     "android": {
       "package": "com.newspaper.deliveryapp",
-      "versionCode": 51,
+      "versionCode": 55,
       "googleServicesFile": "./google-services.json",
       "icon": "./assets/logo.png",
       "adaptiveIcon": {
@@ -26,7 +26,8 @@
       },
       "permissions": [
         "ACCESS_FINE_LOCATION",
-        "ACCESS_COARSE_LOCATION"
+        "ACCESS_COARSE_LOCATION",
+        "com.google.android.gms.permission.AD_ID"
       ]
     },
     "plugins": [
@@ -78,7 +79,14 @@
           }
         }
       ],
-      "@react-native-community/datetimepicker"
+      "@react-native-community/datetimepicker",
+      [
+        "react-native-google-mobile-ads",
+        {
+          "androidAppId": "ca-app-pub-3708607837156422~6853498474",
+          "iosAppId": "ca-app-pub-3940256099942544~1458002511"
+        }
+      ]
     ],
     "scheme": "newspaperapp",
     "experiments": {
@@ -92,4 +100,4 @@
     },
     "owner": "msv-global"
   }
-}   
+}

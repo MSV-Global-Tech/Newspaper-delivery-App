@@ -5,9 +5,10 @@ import {
 import { ArrowLeft, Search, BookOpen, Newspaper } from 'lucide-react-native';
 import { router, useLocalSearchParams } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, Fragment } from 'react';
 import { IMAGES } from '../../assets/images';
 import { store } from '../../utils/store';
+import AdBanner from '../../components/AdBanner';
 
 const CATEGORIES = ['All', 'Paper', 'Magazine'] as const;
 // Karnataka-first language order
@@ -229,16 +230,30 @@ export default function NewspapersScreen() {
                   <Text style={styles.sectionCount}>{catItems.length}</Text>
                 </View>
 
-                {catItems.map((item) => (
-                  <PaperCard key={item.id} item={item} deliveries={deliveries} user={user} requireAuth={requireAuth} />
+                {catItems.map((item, idx) => (
+                  <Fragment key={item.id}>
+                    <PaperCard item={item} deliveries={deliveries} user={user} requireAuth={requireAuth} />
+                    {/* Single banner ad after the 6th paper */}
+                    {cat === 'Paper' && idx === 5 && <AdBanner />}
+                  </Fragment>
                 ))}
+                {/* Magazines are fewer — one banner at the bottom of the section */}
+                {cat === 'Magazine' && <AdBanner />}
               </View>
             );
           })
         ) : (
-          filtered.map((item) => (
-            <PaperCard key={item.id} item={item} deliveries={deliveries} user={user} requireAuth={requireAuth} />
-          ))
+          <>
+            {filtered.map((item, idx) => (
+              <Fragment key={item.id}>
+                <PaperCard item={item} deliveries={deliveries} user={user} requireAuth={requireAuth} />
+                {/* Single banner ad after the 6th paper */}
+                {activeCategory === 'Paper' && idx === 5 && <AdBanner />}
+              </Fragment>
+            ))}
+            {/* Magazines are fewer — one banner at the bottom */}
+            {activeCategory === 'Magazine' && filtered.length > 0 && <AdBanner />}
+          </>
         )}
 
         {filtered.length === 0 && (

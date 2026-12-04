@@ -35,13 +35,17 @@ service cloud.firestore {
     // Legacy: documents created before the Auth migration have no uid. The caller may
     // access them only if the email stored on the document matches the caller's email,
     // so an unrelated logged-in user can no longer read other accounts' documents.
+    //
+    // Note: use data.get(key, default) instead of data.key — in Firestore rules,
+    // reading a field that does not exist throws "Property X is undefined on object"
+    // and denies the request, so the missing-uid case below would never work.
     function isOwner() {
       return request.auth != null &&
              (
-               request.auth.uid == resource.data.uid ||
-               (resource.data.uid == null &&
-                resource.data.email != null &&
-                resource.data.email == request.auth.token.email)
+               resource.data.get('uid', null) == request.auth.uid ||
+               (resource.data.get('uid', null) == null &&
+                resource.data.get('email', null) != null &&
+                resource.data.get('email', null) == request.auth.token.email)
              );
     }
 

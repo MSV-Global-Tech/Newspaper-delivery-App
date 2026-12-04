@@ -385,31 +385,38 @@ export default function AdminCustomerBillingModal({ visible, customer, onClose }
                   ))
                 )}
 
-                {/* Payment History */}
+                {/* Payment History — finalised records: view-only, screenshot kept */}
                 <Text style={[s.sectionLabel, { marginTop: 20 }]}>Payment History</Text>
                 {paidBills.length === 0 ? (
                   <Text style={s.emptyTxt}>No paid bills yet.</Text>
                 ) : (
                   paidBills.map((bill: any, index: number) => (
-                    <TouchableOpacity
+                    <View
                       key={bill.id}
                       style={[s.billRow, { backgroundColor: '#F0FDF4', borderColor: '#BBF7D0' }, index > 0 && { marginTop: 10 }]}
-                      onPress={() => handleEditBill(bill)}
-                      onLongPress={() => handleDeleteBill(bill)}
-                      activeOpacity={0.7}
                     >
                       <View style={[s.dot, { backgroundColor: '#10B981' }]} />
                       <View style={{ flex: 1 }}>
                         <Text style={[s.billAmount, { color: '#166534' }]}>₹{bill.totalAmount} <Text style={s.billMonthTxt}>({bill.month})</Text></Text>
                         <Text style={[s.billMeta, { color: '#15803D' }]}>
-                          Paid: {bill.paidAt ? new Date(bill.paidAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : ''} • Tap to edit • Long press to delete
+                          Paid: {bill.paidAt ? new Date(bill.paidAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : ''}
                         </Text>
+                        {bill.paymentProof && (
+                          <TouchableOpacity
+                            style={s.proofBadge}
+                            onPress={() => handleViewScreenshot(bill.paymentProof, bill)}
+                            activeOpacity={0.7}
+                          >
+                            <Eye size={11} color="#B45309" />
+                            <Text style={s.proofTxt}>View Payment Screenshot</Text>
+                          </TouchableOpacity>
+                        )}
                       </View>
                       <View style={s.paidBadge}>
                         <CheckCircle size={13} color="#065F46" />
                         <Text style={s.paidTxt}>Paid</Text>
                       </View>
-                    </TouchableOpacity>
+                    </View>
                   ))
                 )}
               </>

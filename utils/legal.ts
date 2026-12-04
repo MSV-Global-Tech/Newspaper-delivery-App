@@ -26,11 +26,11 @@ export const TERMS_SECTIONS: LegalSection[] = [
   },
   {
     title: 'Deliveries',
-    body: 'Newspapers are usually delivered between 5:30 AM and 7:00 AM daily. We are not responsible for delays caused by extreme weather, strikes or supply issues. Your delivery schedule is confirmed directly with the owner.',
+    body: 'Your newspaper will be delivered to your doorstep as per the schedule confirmed with the owner. For any further delivery issues or concerns, please contact us and we will help resolve them. We are not responsible for delays caused by extreme weather, strikes or supply issues.',
   },
   {
     title: 'Payments & Refunds',
-    body: 'The ₹50 subscription fee is a one-time payment processed through Razorpay. Once paid, this fee is non-refundable. Any payment disputes should be raised with Razorpay directly.',
+    body: 'The subscription fee is a one-time payment processed through Razorpay. Once paid, the fee is non-refundable when the issue is from your side (for example, a wrong or incomplete address, unavailability to receive the paper, or a change of mind). We are not responsible for any failure, interruption or technical problem on your device, network or app that occurs while making the payment. For any payment-related issue, please contact us and we will help you resolve it.',
   },
   {
     title: 'Account & Data Deletion',
