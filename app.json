@@ -17,7 +17,7 @@
     },
     "android": {
       "package": "com.newspaper.deliveryapp",
-      "versionCode": 55,
+      "versionCode": 56,
       "googleServicesFile": "./google-services.json",
       "icon": "./assets/logo.png",
       "adaptiveIcon": {
